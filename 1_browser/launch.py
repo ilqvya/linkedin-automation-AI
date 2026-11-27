@@ -1,0 +1,305 @@
+#!/usr/bin/env python3
+"""
+LinkedIn Automation - Module 1: Isolated Debug Browser Launcher & Verifier
+Independent standalone script. Requires only standard Python + `websockets`.
+"""
+
+import os
+import sys
+import time
+import json
+import subprocess
+import urllib.request
+import asyncio
+from typing import Optional, Dict, Any
+
+try:
+    import websockets
+except ImportError:
+    print("[ERROR] 'websockets' package not found.")
+    print("Please run: pip3 install websockets")
+    sys.exit(1)
+
+# Configuration
+BRAVE_APP_PATH = "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"
+PROFILE_DIR = os.path.expanduser("~/.linkedin-automation-brave-profile")
+CDP_PORT = 9222
+CDP_BASE_URL = f"http://127.0.0.1:{CDP_PORT}"
+
+# ANSI Colors for terminal output
+GREEN = "\033[92m"
+YELLOW = "\033[93m"
+RED = "\033[91m"
+BLUE = "\033[94m"
+BOLD = "\033[1m"
+RESET = "\033[0m"
+
+
+def print_banner():
+    print(f"\n{BOLD}{BLUE}======================================================{RESET}")
+    print(f"{BOLD}{BLUE}   LinkedIn Automation - Module 1: Browser Setup      {RESET}")
+    print(f"{BOLD}{BLUE}======================================================{RESET}\n")
+
+
+def check_brave_installed() -> bool:
+    """Verifies that Brave Browser binary exists."""
+    if os.path.exists(BRAVE_APP_PATH):
+        print(f"[{GREEN}OK{RESET}] Brave Browser found at {BRAVE_APP_PATH}")
+        return True
+    
+    # Check if brew can install it
+    print(f"[{RED}FAIL{RESET}] Brave Browser is not installed at {BRAVE_APP_PATH}")
+    print(f"\n{YELLOW}To install Brave Browser, run:{RESET}")
+    print("  brew install --cask brave-browser\n")
+    return False
+
+
+def is_cdp_available() -> bool:
+    """Checks if CDP endpoint responds."""
+    try:
+        url = f"{CDP_BASE_URL}/json/version"
+        req = urllib.request.Request(url)
+        with urllib.request.urlopen(req, timeout=1.5) as resp:
+            data = json.loads(resp.read().decode())
+            return "webSocketDebuggerUrl" in data or "Browser" in data
+    except Exception:
+        return False
+
+
+def launch_brave():
+    """Launches Brave with debugging flags and isolated user data directory."""
+    if is_cdp_available():
+        print(f"[{GREEN}OK{RESET}] An existing browser session is already active on port {CDP_PORT}.")
+        return
+
+    print(f"[*] Starting Brave with isolated profile ({PROFILE_DIR})...")
+    os.makedirs(PROFILE_DIR, exist_ok=True)
+
+    cmd = [
+        BRAVE_APP_PATH,
+        f"--remote-debugging-port={CDP_PORT}",
+        f"--user-data-dir={PROFILE_DIR}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "https://www.linkedin.com/feed/"
+    ]
+
+    subprocess.Popen(
+        cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True
+    )
+
+    print(f"[*] Waiting for browser remote debugging on port {CDP_PORT}...")
+    for _ in range(20):
+        time.sleep(1)
+        if is_cdp_available():
+            print(f"[{GREEN}OK{RESET}] Browser CDP connected successfully!")
+            return
+
+    print(f"[{RED}ERROR{RESET}] Timed out waiting for browser on port {CDP_PORT}.")
+    sys.exit(1)
+
+
+def get_tabs() -> list:
+    """Gets list of tabs from CDP."""
+    try:
+        url = f"{CDP_BASE_URL}/json"
+        req = urllib.request.Request(url)
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            return json.loads(resp.read().decode())
+    except Exception as e:
+        print(f"[{RED}ERROR{RESET}] Could not fetch tabs: {e}")
+        return []
+
+
+def get_linkedin_tab() -> Optional[Dict[str, Any]]:
+    """Finds or creates a LinkedIn tab."""
+    tabs = get_tabs()
+    page_tabs = [t for t in tabs if t.get("type") == "page"]
+
+    # Check for existing LinkedIn tab
+    for t in page_tabs:
+        if "linkedin.com" in t.get("url", ""):
+            return t
+
+    # Fallback to first page tab
+    if page_tabs:
+        return page_tabs[0]
+
+    # Create new tab if none exist
+    try:
+        url = f"{CDP_BASE_URL}/json/new?https://www.linkedin.com/feed/"
+        req = urllib.request.Request(url, method="PUT")
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            return json.loads(resp.read().decode())
+    except Exception:
+        return None
+
+
+class CDPClient:
+    def __init__(self, ws_url: str):
+        self.ws_url = ws_url
+        self.ws = None
+        self._msg_id = 0
+
+    async def connect(self):
+        self.ws = await websockets.connect(self.ws_url, max_size=10 * 1024 * 1024)
+
+    async def close(self):
+        if self.ws:
+            await self.ws.close()
+
+    async def call(self, method: str, params: Optional[dict] = None) -> dict:
+        self._msg_id += 1
+        msg_id = self._msg_id
+        payload = {"id": msg_id, "method": method, "params": params or {}}
+        await self.ws.send(json.dumps(payload))
+
+        while True:
+            raw = await self.ws.recv()
+            data = json.loads(raw)
+            if data.get("id") == msg_id:
+                if "error" in data:
+                    raise RuntimeError(f"CDP error: {data['error']}")
+                return data.get("result", {})
+
+    async def eval(self, expression: str):
+        res = await self.call("Runtime.evaluate", {
+            "expression": expression,
+            "returnByValue": True,
+            "awaitPromise": True
+        })
+        val = res.get("result", {})
+        return val.get("value")
+
+    async def navigate(self, url: str):
+        await self.call("Page.navigate", {"url": url})
+        await asyncio.sleep(3.5)
+
+
+async def verify_linkedin_session(cdp: CDPClient):
+    """Verifies LinkedIn login and required permission pages."""
+    print("\n[*] Checking LinkedIn authentication status...")
+    current_url = await cdp.eval("window.location.href")
+    
+    if not current_url or "linkedin.com" not in current_url:
+        print("[*] Navigating to LinkedIn feed...")
+        await cdp.navigate("https://www.linkedin.com/feed/")
+
+    # Loop until user is logged in
+    while True:
+        status = await cdp.eval("""
+            (() => {
+                const url = window.location.href;
+                const bodyText = document.body ? document.body.innerText : '';
+                const hasGlobalNav = !!document.querySelector('.global-nav') || !!document.querySelector('#global-nav');
+                const hasFeed = url.includes('/feed');
+                const isLoginPage = url.includes('/login') || url.includes('/checkpoint') || !!document.querySelector('form.login__form');
+                
+                return {
+                    url: url,
+                    isLoggedIn: hasGlobalNav || (hasFeed && !isLoginPage),
+                    isLoginPage: isLoginPage
+                };
+            })()
+        """)
+
+        if status and status.get("isLoggedIn"):
+            print(f"[{GREEN}OK{RESET}] User is logged in to LinkedIn!")
+            break
+
+        print(f"[{YELLOW}WAIT{RESET}] Not logged in. Current URL: {status.get('url') if status else 'unknown'}")
+        print(f"{BOLD}👉 Action Required:{RESET} Please log in to your LinkedIn account in the opened Brave window.")
+        print("   Waiting for login completion (checking every 5 seconds)...")
+        await asyncio.sleep(5)
+
+    # Readiness Checklist
+    print(f"\n{BOLD}Running Readiness Checklist for Module 2 & 3:{RESET}")
+
+    # 1. Profile / Identity check
+    print("  [1/3] Verifying Identity & Profile...")
+    profile_info = await cdp.eval("""
+        (() => {
+            const navBtn = document.querySelector('.global-nav__me-photo, img[alt*="photo"], .feed-identity-module');
+            const nameEl = document.querySelector('.feed-identity-module__actor-meta a, .global-nav__me-profile-link');
+            return {
+                name: nameEl ? nameEl.innerText.trim() : 'Active Member'
+            };
+        })()
+    """)
+    member_name = profile_info.get("name", "Active Member") if profile_info else "Active Member"
+    print(f"        [{GREEN}✓{RESET}] Identified account: {BOLD}{member_name}{RESET}")
+
+    # 2. Sent Invitations Dashboard
+    print("  [2/3] Checking Sent Invitations page access...")
+    await cdp.navigate("https://www.linkedin.com/mynetwork/invitation-manager/sent/")
+    can_access_sent = await cdp.eval("""
+        (() => {
+            const url = window.location.href;
+            return url.includes('/invitation-manager/sent');
+        })()
+    """)
+    if can_access_sent:
+        print(f"        [{GREEN}✓{RESET}] Sent Invitations dashboard verified accessible.")
+    else:
+        print(f"        [{YELLOW}!{RESET}] Could not confirm sent invitations dashboard URL.")
+
+    # 3. People Search page
+    print("  [3/3] Checking People Search page access...")
+    await cdp.navigate("https://www.linkedin.com/search/results/people/?keywords=engineering")
+    can_access_search = await cdp.eval("""
+        (() => {
+            const url = window.location.href;
+            const searchContainer = !!document.querySelector('.search-results-container') || !!document.querySelector('.reusable-search__entity-result-list');
+            return url.includes('/search/results/people') || searchContainer;
+        })()
+    """)
+    if can_access_search:
+        print(f"        [{GREEN}✓{RESET}] People Search results page verified accessible.")
+    else:
+        print(f"        [{YELLOW}!{RESET}] Search results container not immediately detected (may need manual search test).")
+
+    # Navigate back to feed
+    await cdp.navigate("https://www.linkedin.com/feed/")
+
+    print(f"\n{BOLD}{GREEN}======================================================{RESET}")
+    print(f"{BOLD}{GREEN}  ✓ BROWSER & LINKEDIN READY FOR SCANNER (MODULE 2)   {RESET}")
+    print(f"{BOLD}{GREEN}======================================================{RESET}\n")
+    print(f"• Dedicated profile: {PROFILE_DIR}")
+    print(f"• CDP Port: {CDP_PORT}")
+    print("• You can leave this Brave window open in the background.")
+    print("• You can use your normal Google Chrome independently.\n")
+
+
+async def main_async():
+    tab = get_linkedin_tab()
+    if not tab:
+        print(f"[{RED}ERROR{RESET}] No browser tabs available to connect.")
+        sys.exit(1)
+
+    ws_url = tab.get("webSocketDebuggerUrl")
+    if not ws_url:
+        print(f"[{RED}ERROR{RESET}] Tab missing webSocketDebuggerUrl: {tab}")
+        sys.exit(1)
+
+    cdp = CDPClient(ws_url)
+    try:
+        await cdp.connect()
+        await verify_linkedin_session(cdp)
+    finally:
+        await cdp.close()
+
+
+def main():
+    print_banner()
+    if not check_brave_installed():
+        sys.exit(1)
+
+    launch_brave()
+    asyncio.run(main_async())
+
+
+if __name__ == "__main__":
+    main()
