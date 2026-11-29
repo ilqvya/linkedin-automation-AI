@@ -619,7 +619,7 @@ def calculate_smart_score(
 ) -> Tuple[bool, int, str]:
     """
     Smart seniority scoring engine:
-    - Evaluates company employment strictly on Current role & Headline (rejects Past-only or Former/Ex- profiles).
+    - Evaluates company employment strictly on Current role & Headline (rejects Past-only, Former/Ex-, or 'at OtherCompany' profiles).
     - Evaluates title seniority strictly on Headline + Current role line (never Past jobs or Mutual Connections).
     """
     combined_all = f"{name} {headline} {full_text}".lower()
@@ -629,7 +629,10 @@ def calculate_smart_score(
     # 1. Hard negative exclusions
     if "openvpn" in combined_all or "open vpn" in combined_all:
         return False, 0, "Excluded (OpenVPN)"
-    if has_any(hl_lower, ["voiceover", "voice talent", "student", "intern", "campus ambassador", "volunteer"]):
+    if has_any(hl_lower, [
+        "voiceover", "voice talent", "student", "intern", "campus ambassador",
+        "volunteer", "executive assistant", "administrative assistant"
+    ]) or "ea to " in hl_lower:
         return False, 0, "Excluded (Non-relevant)"
     if is_former_affiliation(hl_lower, co_lower):
         return False, 0, "Excluded (Former/Ex in Headline)"
@@ -655,22 +658,27 @@ def calculate_smart_score(
     in_past_line = co_lower in past_str
 
     # Reject external partner/agency headlines like "Shopify Plus Agency" or "Shopify Partner"
-    if re.search(rf"\b{re.escape(co_lower)}\s+(?:plus\s+)?(?:agency|partner|consultant|expert|freelancer|merchant|store)\b", hl_lower):
+    if re.search(rf"\b{re.escape(co_lower)}\s+(?:plus\s+)?(?:agency|partner|consultant|expert|freelancer|merchant|store|developer\s+agency)\b", hl_lower):
         return False, 0, "Excluded (External Partner/Agency)"
+
+    # If Headline explicitly says "at <OtherCompany>" or "@ <OtherCompany>" and does NOT mention target_company
+    at_matches = re.findall(r"(?:\bat\s+|@\s*)([a-z0-9][^\n|•,;()]*)", hl_lower)
+    if at_matches and not in_headline and not in_current_line:
+        return False, 0, f"Excluded (Headline states another company: {at_matches[0].strip()[:30]})"
 
     # If a Current: line exists and explicitly specifies a DIFFERENT company (and not target_company)
     if current_lines and not in_current_line:
-        # e.g., "Current: Head of Talent at Kalepa" while headline lists multiple companies
-        if " at " in current_str or " @ " in current_str:
+        if " at " in current_str or " @" in current_str:
             return False, 0, "Excluded (Currently at another company)"
 
-    # If they only have a Past: line mentioning the company, and headline works "at <OtherCompany>"
+    # If they only have a Past: line mentioning the company, and neither Current nor Headline has target_company
     if in_past_line and not in_current_line:
-        if not in_headline or re.search(r"\b(?:at|@)\s+(?!" + re.escape(co_lower) + r"\b)[a-z0-9]", hl_lower):
+        if not in_headline or re.search(r"\b(?:at|@)\s*(?!" + re.escape(co_lower) + r"\b)[a-z0-9]", hl_lower):
             return False, 0, "Excluded (Past employee)"
 
+    # Must either mention target_company in Current/Headline OR come from verified currentCompany facet (with no conflicting 'at OtherCompany')
     if not (in_current_line or in_headline or enforced_company_facet):
-        return False, 0, "Excluded (Not currently at company)"
+        return False, 0, "Excluded (Company not in Current role or Headline)"
 
     # 3. Build clean active_role_text for scoring (Headline + Current line ONLY, excluding Past & Mutual Connections)
     active_role_text = f"{hl_lower} {current_str}"
@@ -681,18 +689,22 @@ def calculate_smart_score(
     # 1A. Executive Talent Leaders (Score: 2000)
     if has_any(active_role_text, [
         "chief people", "cpo", "vp people", "vp, people", "vp of people", "vp talent", "vp of talent",
+        "vp hr", "vp of hr", "vp, hr", "vp human resources",
         "head of talent", "head of recruiting", "head of talent acquisition", "head of ta",
+        "head of hr", "head of people", "head of recruitment",
         "director of talent", "director of recruiting", "director, talent", "director, recruiting",
-        "director of talent acquisition", "global head of talent", "head of people"
+        "director of talent acquisition", "director, head of hr", "director of hr", "director of people",
+        "global head of talent"
     ]):
         return True, 2000, "Executive Talent Leader"
 
     # 1B. Lead, Principal & Manager of Recruiting (Score: 1750)
     if has_any(active_role_text, [
-        "recruiting manager", "talent acquisition manager", "ta manager", "manager, talent acquisition",
-        "manager, recruiting", "lead recruiter", "principal recruiter", "staff recruiter",
-        "talent acquisition lead", "lead technical recruiter", "principal technical recruiter",
-        "recruiting lead", "lead talent partner"
+        "recruiting manager", "recruitment manager", "talent acquisition manager", "ta manager",
+        "manager, talent acquisition", "manager, recruiting", "recruiting leader", "recruitment leader",
+        "talent leader", "talent acquisition leader", "lead recruiter", "principal recruiter",
+        "staff recruiter", "talent acquisition lead", "lead technical recruiter",
+        "principal technical recruiter", "recruiting lead", "lead talent partner"
     ]):
         return True, 1750, "Lead / Manager Recruiter"
 
@@ -708,8 +720,8 @@ def calculate_smart_score(
     # 1D. Technical Recruiters & Recruiters (Score: 1400)
     if has_any(active_role_text, [
         "technical recruiter", "engineering recruiter", "r&d recruiter", "recruiter",
-        "talent acquisition partner", "talent acquisition specialist", "talent acquisition",
-        "talent partner", "recruiting partner"
+        "recruitment", "recruiting", "talent acquisition partner",
+        "talent acquisition specialist", "talent acquisition", "talent partner", "recruiting partner"
     ]):
         return True, 1400, "Technical Recruiter"
 
@@ -727,13 +739,13 @@ def calculate_smart_score(
     # 2A. C-Level & Founders (Score: 1150)
     if has_any(active_role_text, [
         "chief executive", "ceo", "chief technology", "cto", "chief operating", "coo",
-        "chief product officer", "co-founder", "cofounder", "founder", "president"
+        "chief product officer", "co-founder", "cofounder", "founder"
     ]):
         return True, 1150, "Founder / CEO / CTO"
 
     # 2B. Product Executives (Score: 1050)
     if has_any(active_role_text, [
-        "vp of product", "vp, product", "vp product", "head of product",
+        "vp of product", "vp, product", "vp product", "vice president of product", "head of product",
         "director of product", "director, product", "director of product management"
     ]):
         return True, 1050, "Product Executive"
@@ -757,8 +769,8 @@ def calculate_smart_score(
     # ==========================================================================
     # 3A. Engineering Directors & VPs (Score: 780)
     if has_any(active_role_text, [
-        "vp of engineering", "vp, engineering", "vp engineering", "head of engineering",
-        "director of engineering", "director, engineering", "director of software engineering"
+        "vp of engineering", "vp, engineering", "vp engineering", "vice president of engineering",
+        "head of engineering", "director of engineering", "director, engineering", "director of software engineering"
     ]):
         return True, 780, "Engineering Director / VP"
 
@@ -799,65 +811,72 @@ def calculate_smart_score(
     return True, 200, "Employee"
 
 
-async def resolve_company_id(cdp: ResilientCDPClient, company_name: str) -> Optional[str]:
+async def resolve_company_facet(cdp: ResilientCDPClient, company_name: str) -> Optional[str]:
     """
-    Resolves the official numeric LinkedIn Company ID for `company_name`
-    so searches can filter strictly by `currentCompany=["<ID>"]`.
+    Resolves the official `currentCompany` JSON array string (e.g. '["784652","10462386"]')
+    by navigating to the target company's official LinkedIn page and reading the "X employees" search link.
+    Never scans raw page HTML for `urn:li:fsd_company` (which contains the logged-in user's own company!).
     """
-    log(f"[*] Resolving official LinkedIn Company ID for [{BOLD}{company_name}{RESET}]...")
+    log(f"[*] Resolving official LinkedIn Company Page for [{BOLD}{company_name}{RESET}]...")
     enc_co = urllib.parse.quote(company_name)
     search_url = f"https://www.linkedin.com/search/results/companies/?keywords={enc_co}&origin=GLOBAL_SEARCH_HEADER"
-    await cdp.navigate(search_url, wait_sec=3.5)
+    await cdp.navigate(search_url, wait_sec=3.8)
 
-    res = await cdp.eval("""
+    company_url = await cdp.eval(f"""
+    (() => {{
+        const target = {json.dumps(company_name.lower().strip())};
+        const main = document.querySelector('main') || document.body;
+        const links = Array.from(main.querySelectorAll('a[href*="/company/"]'))
+            .filter(a => !a.href.includes('/company/unavailable'));
+
+        // 1. Prefer exact title match on the first line of the company link text
+        for (const a of links) {{
+            const firstLine = ((a.innerText || '').split('\\n')[0] || '').trim().toLowerCase();
+            if (firstLine === target) {{
+                return a.href.split('?')[0];
+            }}
+        }}
+        // 2. Fallback to first company link inside main search results
+        for (const a of links) {{
+            const text = (a.innerText || '').trim();
+            if (text.length > 0) return a.href.split('?')[0];
+        }}
+        return null;
+    }})()
+    """)
+
+    if not company_url:
+        log(f"[{YELLOW}!{RESET}] Could not find company page for {company_name}; using keyword search.")
+        return None
+
+    log(f"[*] Visiting official company page: {company_url}")
+    await cdp.navigate(company_url, wait_sec=3.8)
+
+    facet_raw = await cdp.eval("""
     (() => {
-        // 1. Check for currentCompany link directly in the first company card
-        const firstCard = document.querySelector('.reusable-search__result-container, li');
-        const scope = firstCard || document;
-        const coLinks = Array.from(scope.querySelectorAll('a[href*="currentCompany="]')).map(a => a.href);
-        for (const href of coLinks) {
-            const m = decodeURIComponent(href).match(/currentCompany=\\["(\\d+)"\\]/);
-            if (m) return { id: m[1], companyUrl: null };
+        const main = document.querySelector('main') || document.body;
+        const links = Array.from(main.querySelectorAll('a[href*="currentCompany="]'));
+        for (const a of links) {
+            try {
+                const u = new URL(a.href);
+                const cc = u.searchParams.get('currentCompany');
+                if (cc && cc.startsWith('[')) return cc;
+            } catch (e) {}
         }
-        // 2. Otherwise grab the first /company/<slug>/ URL
-        const pageLinks = Array.from(document.querySelectorAll('a[href*="/company/"]'))
-            .map(a => a.href.split('?')[0])
-            .filter(h => !h.includes('/company/unavailable'));
-        return { id: null, companyUrl: pageLinks[0] || null };
+        return null;
     })()
     """)
 
-    if res and res.get("id"):
-        cid = res["id"]
-        log(f"[{GREEN}OK{RESET}] Resolved {company_name} Company ID: {BOLD}{cid}{RESET}")
-        return cid
+    if facet_raw:
+        log(f"[{GREEN}OK{RESET}] Resolved {company_name} currentCompany facet: {BOLD}{facet_raw}{RESET}")
+        return facet_raw
 
-    # Fallback: visit the company page to extract currentCompany ID from "See all employees" link
-    company_url = res.get("companyUrl") if res else None
-    if company_url:
-        await cdp.navigate(company_url, wait_sec=3.5)
-        cid = await cdp.eval("""
-        (() => {
-            const links = Array.from(document.querySelectorAll('a[href*="currentCompany="]')).map(a => a.href);
-            for (const href of links) {
-                const m = decodeURIComponent(href).match(/currentCompany=\\["(\\d+)"\\]/);
-                if (m) return m[1];
-            }
-            const html = document.documentElement.innerHTML;
-            const um = html.match(/urn:li:fsd_company:(\\d+)/);
-            return um ? um[1] : null;
-        })()
-        """)
-        if cid:
-            log(f"[{GREEN}OK{RESET}] Resolved {company_name} Company ID from company page: {BOLD}{cid}{RESET}")
-            return cid
-
-    log(f"[{YELLOW}!{RESET}] Could not resolve numeric Company ID for {company_name}; falling back to strict keyword filtering.")
+    log(f"[{YELLOW}!{RESET}] Could not extract currentCompany link from {company_url}; using strict keyword search.")
     return None
 
 
 async def parse_cards_on_page(cdp: ResilientCDPClient) -> List[Dict[str, str]]:
-    """Extracts candidate profile card data from the current LinkedIn search page."""
+    """Extracts candidate profile card data from the current LinkedIn search page (ignoring mutual connection links)."""
     js = """
     (() => {
         const results = [];
@@ -867,27 +886,29 @@ async def parse_cards_on_page(cdp: ResilientCDPClient) -> List[Dict[str, str]]:
             const rawHref = a.href.split('?')[0];
             if (!rawHref.includes('/in/') || rawHref.endsWith('/in/') || rawHref.includes('unavailable')) continue;
             
-            const container = a.closest('li') || a.parentElement;
-            const text = container ? container.innerText.trim() : a.innerText.trim();
-            if (text.includes('\\n') && !seen.has(rawHref)) {
-                seen.add(rawHref);
-                const lines = text.split('\\n').map(l => l.trim()).filter(Boolean);
-                let name = lines[0] ? lines[0].replace(/\\s*•\\s*.*$/, '').trim() : '';
-                // Strip degree badge or credential noise after comma if needed
-                let headline = lines[1] || '';
-                let location = lines[2] || '';
-                if (headline.includes('1st') || headline.includes('2nd') || headline.includes('3rd')) {
-                    headline = lines[2] || '';
-                    location = lines[3] || '';
-                }
-                results.push({
-                    url: rawHref,
-                    name: name,
-                    headline: headline,
-                    location: location,
-                    full: text
-                });
+            // Only the primary candidate link on a card has multi-line text (Name + Degree + Headline);
+            // mutual connection links only have a single-line name.
+            const anchorText = (a.innerText || '').trim();
+            if (!anchorText.includes('\\n') || seen.has(rawHref)) continue;
+            seen.add(rawHref);
+
+            const container = a.closest('[role="listitem"], li') || a.parentElement;
+            const fullText = container ? container.innerText.trim() : anchorText;
+            const lines = anchorText.split('\\n').map(l => l.trim()).filter(Boolean);
+            let name = lines[0] ? lines[0].replace(/\\s*•\\s*.*$/, '').trim() : '';
+            let headline = lines[1] || '';
+            let location = lines[2] || '';
+            if (headline.includes('1st') || headline.includes('2nd') || headline.includes('3rd')) {
+                headline = lines[2] || '';
+                location = lines[3] || '';
             }
+            results.push({
+                url: rawHref,
+                name: name,
+                headline: headline,
+                location: location,
+                full: fullText
+            });
         }
         return results;
     })()
@@ -916,8 +937,8 @@ async def scan_all_employees_to_cache(cdp: ResilientCDPClient, company_name: str
     log(f"Final persistent destination: {final_cache_path}")
     log(f"=======================================================\n")
 
-    company_id = await resolve_company_id(cdp, company_name)
-    has_facet = bool(company_id)
+    company_facet = await resolve_company_facet(cdp, company_name)
+    has_facet = bool(company_facet)
     co_prefix = "" if has_facet else f"{company_name} "
 
     queries = [
@@ -953,7 +974,7 @@ async def scan_all_employees_to_cache(cdp: ResilientCDPClient, company_name: str
         for page in range(1, max_pages + 1):
             enc_q = urllib.parse.quote(q) if q else ""
             if has_facet:
-                facet_param = urllib.parse.quote(f'["{company_id}"]')
+                facet_param = urllib.parse.quote(company_facet)
                 search_url = f"https://www.linkedin.com/search/results/people/?currentCompany={facet_param}&origin=FACETED_SEARCH"
                 if enc_q:
                     search_url += f"&keywords={enc_q}"
