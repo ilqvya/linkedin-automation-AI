@@ -60,8 +60,8 @@ python3 linkedin-connector.py "Shopify" --status
   2. 🇨🇦 **Canada (3rd+ Degree):** Full sweep of remaining Canadian employees
   3. 🇺🇸 **United States (2nd Degree):** High-value mutual connections in US
   4. 🇺🇸 **United States (3rd+ Degree):** Full sweep of US employees
-  5. 🇪🇺 **Europe, UK, Switzerland & Ukraine (2nd Degree):** European hub mutual connections
-  6. 🇪🇺 **Europe, UK, Switzerland & Ukraine (3rd+ Degree):** Full European sweep
+  5. 🇪🇺 **EU (All 27 Member States), UK, Switzerland & Ukraine (2nd Degree):** Full European hub mutual connections
+  6. 🇪🇺 **EU (All 27 Member States), UK, Switzerland & Ukraine (3rd+ Degree):** Full European sweep across all 27 EU countries, UK, Switzerland & Ukraine
   7. 🇲🇽 **Mexico:** Single search capturing all Mexico employees
   8. 🇦🇺 🇳🇿 **Australia & New Zealand:** Single search capturing all ANZ employees
 * **Instant In-Memory & Final File Deduplication:** Uses canonical URL hashing during scan plus an atomic deduplication pass on the `.txt` cache file so any profile seen across multiple shards is only recorded once.

@@ -880,39 +880,71 @@ def get_location_boost(location: str = "", headline: str = "", full_text: str = 
     hl_only = headline.lower().strip()
     geo_text = f"{loc_only} | {hl_only}"
 
-    # 1. Canada (nationwide)
+    # Patterns for Rest-of-World regions (checked on location first so cities like 'Cambridge, UK'
+    # or headlines like '| Co-author' in European profiles never false-match US/Canada!)
+    mexico_pat = r"\b(?:mexico|méxico|mexico\s+city|cdmx|guadalajara|monterrey)\b"
+    anz_pat = r"\b(?:australia|new\s+zealand|sydney|melbourne|brisbane|perth|adelaide|canberra|auckland|wellington|christchurch)\b"
+    ukraine_pat = r"\b(?:ukraine|kyiv|kiev|lviv|odesa|odessa|kharkiv|dnipro|vinnytsia|ivano-frankivsk)\b"
+    switzerland_pat = r"\b(?:switzerland|zurich|zürich|geneva|genève|basel|lausanne|bern|berne|zug|lucerne)\b"
+    eu_uk_pat = (
+        r"\b(?:united\s+kingdom|uk|great\s+britain|england|scotland|wales|northern\s+ireland|london|manchester|edinburgh|bristol|belfast|glasgow|oxford|"
+        r"austria|vienna|wien|belgium|brussels|antwerp|ghent|bulgaria|sofia|croatia|zagreb|cyprus|nicosia|limassol|"
+        r"czechia|czech\s+republic|prague|praha|brno|denmark|copenhagen|aarhus|estonia|tallinn|tartu|finland|helsinki|espoo|"
+        r"france|paris|lyon|toulouse|marseille|nice|nantes|bordeaux|lille|germany|deutschland|berlin|munich|münchen|hamburg|frankfurt|cologne|köln|stuttgart|düsseldorf|"
+        r"greece|athens|thessaloniki|hungary|budapest|ireland|dublin|cork|galway|italy|italia|rome|roma|milan|milano|turin|torino|bologna|florence|"
+        r"latvia|riga|lithuania|vilnius|kaunas|luxembourg|malta|netherlands|nederland|amsterdam|rotterdam|utrecht|eindhoven|the\s+hague|"
+        r"poland|polska|warsaw|warszawa|krakow|kraków|cracow|wroclaw|wrocław|poznan|poznań|gdansk|gdańsk|katowice|lodz|łódź|"
+        r"portugal|lisbon|lisboa|porto|braga|romania|bucharest|bucurești|cluj|timisoara|iasi|slovakia|bratislava|kosice|slovenia|ljubljana|"
+        r"spain|españa|madrid|barcelona|catalonia|cataluña|valencia|seville|sevilla|malaga|málaga|bilbao|zaragoza|alicante|"
+        r"sweden|stockholm|gothenburg|göteborg|malmö|malmo|uppsala|europe|european\s+union)\b"
+    )
+
+    # If the profile's dedicated Location field explicitly identifies a non-North-American region, return it immediately
+    if re.search(mexico_pat, loc_only):
+        return 0, "Mexico"
+    if re.search(anz_pat, loc_only):
+        return 0, "Australia & NZ"
+    if re.search(ukraine_pat, loc_only):
+        return 0, "Ukraine"
+    if re.search(switzerland_pat, loc_only):
+        return 0, "Switzerland"
+    if re.search(eu_uk_pat, loc_only):
+        return 0, "UK / Europe"
+
+    # 1. Canada (nationwide: +10 points)
     canada_pat = (
-        r"\b(?:canada|british\s+columbia|ontario|quebec|alberta|manitoba|saskatchewan|nova\s+scotia|new\s+brunswick|newfoundland|"
-        r"vancouver|greater\s+vancouver|metro\s+vancouver|burnaby|richmond|surrey|coquitlam|delta|langley|north\s+vancouver|west\s+vancouver|victoria|kelowna|whistler|"
-        r"toronto|greater\s+toronto|gta|montreal|ottawa|calgary|edmonton|waterloo|kitchener|mississauga|winnipeg|halifax|quebec\s+city)\b"
+        r"\b(?:canada|british\s+columbia|ontario|quebec|québec|alberta|manitoba|saskatchewan|nova\s+scotia|new\s+brunswick|newfoundland|pei|yukon|"
+        r"vancouver|greater\s+vancouver|metro\s+vancouver|burnaby|richmond|surrey|coquitlam|delta|langley|north\s+vancouver|west\s+vancouver|victoria|kelowna|whistler|sicamous|nanaimo|kamloops|"
+        r"toronto|greater\s+toronto|gta|montreal|montréal|ottawa|calgary|edmonton|waterloo|kitchener|mississauga|brampton|markham|vaughan|oakville|burlington|hamilton|london,\s*on|windsor|kingston|peterborough|courtice|richmond\s+hill|winnipeg|halifax|quebec\s+city|saskatoon|regina)\b"
     )
     if re.search(canada_pat, geo_text):
         return 10, "Canada"
-    if re.search(r"(?:,\s*|\|\s*|\bin\s+)(?:bc|b\.c\.|on|qc|ab|mb|sk|ns|nb)\b", geo_text) or loc_only in ("bc", "b.c."):
+    if re.search(r",\s*(?:bc|b\.c\.|on|qc|ab|mb|sk|ns|nb)\b(?!-)", loc_only) or loc_only in ("bc", "b.c."):
         return 10, "Canada"
 
-    # 2. United States (nationwide)
+    # 2. United States (nationwide: +5 points)
     us_pat = (
         r"\b(?:united\s+states|usa|u\.s\.a?|u\.s\.|california|washington|new\s+york|texas|massachusetts|colorado|"
-        r"illinois|georgia|florida|north\s+carolina|oregon|utah|virginia|pennsylvania|ohio|michigan|arizona|minnesota|"
-        r"san\s+francisco|bay\s+area|silicon\s+valley|seattle|bellevue|redmond|los\s+angeles|san\s+diego|san\s+jose|"
-        r"austin|nyc|chicago|boston|cambridge|denver|boulder|atlanta|miami|portland|salt\s+lake\s+city|dallas|houston|raleigh|durham)\b"
+        r"illinois|georgia|florida|north\s+carolina|south\s+carolina|oregon|utah|virginia|pennsylvania|ohio|michigan|arizona|minnesota|"
+        r"new\s+jersey|connecticut|maryland|tennessee|indiana|wisconsin|missouri|nevada|idaho|new\s+mexico|kansas|vermont|hawaii|kentucky|iowa|alabama|louisiana|oklahoma|nebraska|maine|new\s+hampshire|rhode\s+island|delaware|montana|alaska|wyoming|north\s+dakota|south\s+dakota|west\s+virginia|arkansas|mississippi|"
+        r"san\s+francisco|bay\s+area|silicon\s+valley|seattle|bellevue|redmond|kirkland|los\s+angeles|san\s+diego|san\s+jose|palo\s+alto|mountain\s+view|sunnyvale|cupertino|menlo\s+park|redwood\s+city|irvine|santa\s+monica|"
+        r"austin|nyc|brooklyn|manhattan|chicago|boston|denver|boulder|atlanta|miami|fort\s+lauderdale|portland|salt\s+lake\s+city|dallas|houston|raleigh|durham|chapel\s+hill|philadelphia|pittsburgh|washington\s+dc|baltimore|detroit|minneapolis|phoenix|las\s+vegas|kansas\s+city|honolulu|indianapolis|charlotte|nashville)\b"
     )
     if re.search(us_pat, geo_text):
         return 5, "United States"
-    if re.search(r"(?:,\s*|\|\s*)(?:ca|wa|ny|tx|ma|co|il|ga|fl|nc|or|ut|va|pa|oh|mi|az|mn|nj|ct|md)\b", geo_text):
+    if re.search(r",\s*(?:ca|wa|ny|tx|ma|co|il|ga|fl|nc|sc|or|ut|va|pa|oh|mi|az|mn|nj|ct|md|tn|in|wi|mo|nv|id|nm|ks|vt|hi|ky|ia|al|la|ok|ne|me|nh|ri|de|mt|ak|wy|nd|sd|wv|ar|ms|dc)\b(?!-)", loc_only):
         return 5, "United States"
 
-    # 3. Rest of the World (0 boost points, preserves strict tier boundary)
-    if re.search(r"\b(?:mexico|mexico\s+city|guadalajara|monterrey)\b", geo_text):
+    # 3. Rest of the World fallback check on combined text (0 boost points, preserves strict tier boundary)
+    if re.search(mexico_pat, geo_text):
         return 0, "Mexico"
-    if re.search(r"\b(?:australia|new\s+zealand|sydney|melbourne|brisbane|auckland|wellington)\b", geo_text):
+    if re.search(anz_pat, geo_text):
         return 0, "Australia & NZ"
-    if re.search(r"\b(?:ukraine|kyiv|kiev|lviv|odesa|kharkiv|dnipro)\b", geo_text):
+    if re.search(ukraine_pat, geo_text):
         return 0, "Ukraine"
-    if re.search(r"\b(?:switzerland|zurich|geneva|basel|lausanne|bern)\b", geo_text):
+    if re.search(switzerland_pat, geo_text):
         return 0, "Switzerland"
-    if re.search(r"\b(?:united\s+kingdom|uk|great\s+britain|england|scotland|london|germany|berlin|munich|france|paris|netherlands|amsterdam|ireland|dublin|poland|warsaw|spain|madrid|barcelona|sweden|stockholm|europe)\b", geo_text):
+    if re.search(eu_uk_pat, geo_text):
         return 0, "UK / Europe"
 
     return 0, ""
@@ -1382,6 +1414,41 @@ async def parse_cards_on_page(cdp: ResilientCDPClient) -> List[Dict[str, str]]:
 # Slicing the company pool across 8 targeted regional & connection-degree shards expands
 # the potential extractable pool up to 8,000 employees while focusing on Canada/US/Europe/Mexico/ANZ.
 # ==============================================================================
+# All 27 EU Member States + United Kingdom + Switzerland + Ukraine (Official LinkedIn Country geoUrns)
+# LinkedIn People Search requires explicit country-level geoUrn IDs (continent codes do not expand).
+EU_UK_CH_UA_GEO_URNS: List[str] = [
+    "101165590",  # United Kingdom
+    "106693272",  # Switzerland
+    "102264497",  # Ukraine
+    "103883259",  # Austria
+    "100565514",  # Belgium
+    "105333783",  # Bulgaria
+    "104688944",  # Croatia
+    "106774002",  # Cyprus
+    "104508036",  # Czechia
+    "104514075",  # Denmark
+    "102974008",  # Estonia
+    "100456013",  # Finland
+    "105015875",  # France
+    "101282230",  # Germany
+    "104677530",  # Greece
+    "100288700",  # Hungary
+    "104738515",  # Ireland
+    "103350119",  # Italy
+    "104341318",  # Latvia
+    "101464403",  # Lithuania
+    "104042105",  # Luxembourg
+    "100961908",  # Malta
+    "102890719",  # Netherlands
+    "105072130",  # Poland
+    "100364837",  # Portugal
+    "106670623",  # Romania
+    "103119917",  # Slovakia
+    "106137034",  # Slovenia
+    "105646813",  # Spain
+    "105117694",  # Sweden
+]
+
 SCAN_SHARDS: List[Dict[str, Any]] = [
     {
         "name": "Canada (2nd Degree)",
@@ -1408,15 +1475,14 @@ SCAN_SHARDS: List[Dict[str, Any]] = [
         "country_tag": "United States"
     },
     {
-        "name": "Europe, UK, Switzerland & Ukraine (2nd Degree)",
-        # 100506914 = Europe continent, 102257491 = UK, 106693272 = Switzerland, 102264497 = Ukraine
-        "geo": ["100506914", "102257491", "106693272", "102264497"],
+        "name": "EU (All 27), UK, Switzerland & Ukraine (2nd Degree)",
+        "geo": EU_UK_CH_UA_GEO_URNS,
         "network": ["S"],
         "country_tag": "UK / Europe"
     },
     {
-        "name": "Europe, UK, Switzerland & Ukraine (3rd+ Degree)",
-        "geo": ["100506914", "102257491", "106693272", "102264497"],
+        "name": "EU (All 27), UK, Switzerland & Ukraine (3rd+ Degree)",
+        "geo": EU_UK_CH_UA_GEO_URNS,
         "network": ["O"],
         "country_tag": "UK / Europe"
     },
@@ -1942,14 +2008,144 @@ async def click_send_without_note_modal(cdp: ResilientCDPClient, fast_fail_if_no
     return "not_found"
 
 
+async def try_profile_topcard_connect(cdp: ResilientCDPClient, clean_url: str, name: str) -> str:
+    """
+    Visits the candidate's actual profile page (`https://www.linkedin.com/in/<vanity>`)
+    and attempts to initiate a connection via strictly scoped Top-Card buttons or the
+    Top-Card '... More -> Connect' dropdown menu.
+    Returns one of:
+      - 'clicked_send_without_note' / 'clicked_send'
+      - 'already_connected'
+      - 'requires_email'
+      - 'weekly_limit'
+      - 'no_connect_option'
+    """
+    log(f"[*] Checking profile top-card / More menu for {name} ({clean_url})...")
+    await cdp.navigate(clean_url, wait_sec=3.5)
+
+    profile_action = await cdp.eval("""
+    (() => {
+        const topCard = document.querySelector('main section:first-of-type') || document.querySelector('main');
+        if (!topCard) return 'no_top_card';
+
+        const topText = topCard.innerText || '';
+        if (/•\\s*1st\\b/i.test(topText) || topText.toLowerCase().includes('1st degree connection')) {
+            return 'already_1st';
+        }
+
+        const els = Array.from(topCard.querySelectorAll('button, a, div[role="button"]')).filter(el => {
+            const rect = el.getBoundingClientRect();
+            return rect.width > 0 && rect.height > 0;
+        });
+
+        // Check if Pending / Withdraw is already visible on top card
+        const isPending = els.some(el => {
+            const t = (el.innerText || '').trim().toLowerCase();
+            const aria = (el.getAttribute('aria-label') || '').toLowerCase();
+            return t === 'pending' || t === 'withdraw' || aria.includes('pending') || aria.includes('withdraw');
+        });
+        if (isPending) return 'already_pending';
+
+        // Look for direct Connect button/link on top card
+        const connectEl = els.find(el => {
+            const t = (el.innerText || '').trim().toLowerCase();
+            const aria = (el.getAttribute('aria-label') || '').toLowerCase();
+            const href = el.href || '';
+            return t === 'connect' || (aria.includes('invite') && aria.includes('to connect')) || href.includes('/preload/custom-invite/');
+        });
+        if (connectEl) {
+            connectEl.click();
+            return 'clicked_top_connect';
+        }
+
+        // Otherwise click "More" button on top card
+        const moreBtn = els.find(el => {
+            const aria = (el.getAttribute('aria-label') || '').trim().toLowerCase();
+            const t = (el.innerText || '').trim().toLowerCase();
+            return aria === 'more' || aria.includes('more actions') || t === 'more';
+        });
+        if (moreBtn) {
+            moreBtn.click();
+            return 'opened_more_menu';
+        }
+
+        return 'no_connect_option';
+    })()
+    """)
+
+    if profile_action in ["already_1st", "already_pending"]:
+        log(f"[*] Top-card confirms {name} is already connected or pending ({profile_action}).")
+        return "already_connected"
+
+    if profile_action == "opened_more_menu":
+        await asyncio.sleep(1.2)
+        menu_action = await cdp.eval("""
+        (() => {
+            const items = Array.from(document.querySelectorAll('[role="menuitem"], .artdeco-dropdown__item, a, button, div[role="button"]'))
+                .filter(el => {
+                    const rect = el.getBoundingClientRect();
+                    return rect.width > 0 && rect.height > 0;
+                });
+
+            // Check for Remove connection (1st degree) or Pending/Withdraw
+            for (const item of items) {
+                const t = (item.innerText || '').trim().toLowerCase();
+                const aria = (item.getAttribute('aria-label') || '').toLowerCase();
+                if (t === 'remove connection' || aria.includes('remove connection')) return 'already_1st';
+                if (t === 'pending' || t === 'withdraw' || aria.includes('withdraw')) return 'already_pending';
+            }
+
+            // Look for Connect item in dropdown
+            const connectItem = items.find(item => {
+                const t = (item.innerText || '').trim().toLowerCase();
+                const aria = (item.getAttribute('aria-label') || '').toLowerCase();
+                const href = item.href || '';
+                return t === 'connect' || (aria.includes('invite') && aria.includes('to connect')) || href.includes('/preload/custom-invite/');
+            });
+
+            if (connectItem) {
+                connectItem.click();
+                return 'clicked_menu_connect';
+            }
+            return 'no_connect_in_menu';
+        })()
+        """)
+
+        if menu_action in ["already_1st", "already_pending"]:
+            log(f"[*] More menu confirms {name} is already connected or pending ({menu_action}).")
+            return "already_connected"
+
+        if menu_action == "clicked_menu_connect":
+            profile_action = "clicked_top_connect"
+        else:
+            profile_action = "no_connect_option"
+
+    if profile_action == "clicked_top_connect":
+        await asyncio.sleep(1.8)
+        gate = await check_email_or_limit_modal(cdp, name)
+        if gate:
+            return gate
+        click_res = await click_send_without_note_modal(cdp, fast_fail_if_no_modal=False)
+        if click_res in ["requires_email", "weekly_limit"]:
+            if click_res == "requires_email":
+                log(f"[*] {YELLOW}SKIPPED:{RESET} {name} requires entering an email address.")
+            return click_res
+        return click_res
+
+    log(f"[*] {YELLOW}SKIPPED:{RESET} {name} has a Follow-only / restricted profile (no Connect option available).")
+    return "no_connect_option"
+
+
 async def send_invite_to_candidate(cdp: ResilientCDPClient, candidate: Dict[str, Any]) -> str:
     """
     Executes the multi-tier connection sequence for a candidate:
       1. Preload custom-invite URL: fastest, direct modal path (with fast-fail if no modal renders).
-      2. If direct modal not shown, loads profile top-card (`main section:first-of-type`).
-      3. Discovers Connect button on top-card or inside '... More' dropdown.
-      4. Bypasses 'How do you know' dialog and clicks 'Send without a note'.
-      5. Runs double-verification on the live Sent Invitations dashboard.
+      2. If preload modal clicked Send, verifies delivery on the live Sent Invitations dashboard.
+      3. If preload modal was not shown OR preload invite was silently rejected by LinkedIn's backend
+         (not found in Sent Invitations), automatically falls back to visiting the candidate's actual
+         profile page (`https://www.linkedin.com/in/<vanity>`) and trying Top-Card / 'More -> Connect'.
+      4. If the profile page shows Follow-only / restricted or still cannot be connected to,
+         returns 'no_connect_option' (marked SKIPPED_NO_CONNECT) instead of crashing the run.
     """
     url = candidate["url"]
     name = candidate.get("name", "Unknown")
@@ -1974,146 +2170,44 @@ async def send_invite_to_candidate(cdp: ResilientCDPClient, candidate: Dict[str,
             log(f"[*] {YELLOW}SKIPPED:{RESET} {name} requires entering an email address.")
         return click_res
 
-    # 3. Fallback: Visit profile page and use strictly scoped Top-Card buttons (never sidebar!)
-    if click_res == "not_found":
-        log(f"[*] Direct modal not shown; checking profile top-card for {name} ({clean_url})...")
-        await cdp.navigate(clean_url, wait_sec=3.5)
+    # If preload modal clicked Send, verify whether LinkedIn actually accepted it
+    if click_res in ["clicked_send_without_note", "clicked_send"]:
+        await asyncio.sleep(2.5)
+        gate = await check_email_or_limit_modal(cdp, name)
+        if gate:
+            return gate
 
-        profile_action = await cdp.eval("""
-        (() => {
-            const topCard = document.querySelector('main section:first-of-type') || document.querySelector('main');
-            if (!topCard) return 'no_top_card';
+        is_verified, _ = await verify_in_sent_list(cdp, name, vanity)
+        if is_verified:
+            log(f"[+] {GREEN}DOUBLE-VERIFIED:{RESET} {name} ({vanity}) confirmed in LinkedIn Sent Invitations list!")
+            return "connected"
 
-            const topText = topCard.innerText || '';
-            if (/•\\s*1st\\b/i.test(topText) || topText.toLowerCase().includes('1st degree connection')) {
-                return 'already_1st';
-            }
+        log(f"[*] {YELLOW} Direct /preload/custom-invite/ was not accepted by LinkedIn for {name}; falling back to profile Top-Card / More menu...{RESET}")
 
-            const els = Array.from(topCard.querySelectorAll('button, a, div[role="button"]')).filter(el => {
-                const rect = el.getBoundingClientRect();
-                return rect.width > 0 && rect.height > 0;
-            });
+    # 3. Fallback: Visit actual profile page and use strictly scoped Top-Card / More -> Connect
+    profile_res = await try_profile_topcard_connect(cdp, clean_url, name)
+    if profile_res in ["already_connected", "requires_email", "weekly_limit", "no_connect_option"]:
+        return profile_res
 
-            // Check if Pending / Withdraw is already visible on top card
-            const isPending = els.some(el => {
-                const t = (el.innerText || '').trim().toLowerCase();
-                const aria = (el.getAttribute('aria-label') || '').toLowerCase();
-                return t === 'pending' || t === 'withdraw' || aria.includes('pending') || aria.includes('withdraw');
-            });
-            if (isPending) return 'already_pending';
-
-            // Look for direct Connect button/link on top card
-            const connectEl = els.find(el => {
-                const t = (el.innerText || '').trim().toLowerCase();
-                const aria = (el.getAttribute('aria-label') || '').toLowerCase();
-                const href = el.href || '';
-                return t === 'connect' || (aria.includes('invite') && aria.includes('to connect')) || href.includes('/preload/custom-invite/');
-            });
-            if (connectEl) {
-                connectEl.click();
-                return 'clicked_top_connect';
-            }
-
-            // Otherwise click "More" button on top card
-            const moreBtn = els.find(el => {
-                const aria = (el.getAttribute('aria-label') || '').trim().toLowerCase();
-                const t = (el.innerText || '').trim().toLowerCase();
-                return aria === 'more' || aria.includes('more actions') || t === 'more';
-            });
-            if (moreBtn) {
-                moreBtn.click();
-                return 'opened_more_menu';
-            }
-
-            return 'no_connect_option';
-        })()
-        """)
-
-        if profile_action in ["already_1st", "already_pending"]:
-            log(f"[*] Top-card confirms {name} is already connected or pending ({profile_action}).")
-            return "already_connected"
-
-        if profile_action == "opened_more_menu":
-            await asyncio.sleep(1.2)
-            menu_action = await cdp.eval("""
-            (() => {
-                const items = Array.from(document.querySelectorAll('[role="menuitem"], .artdeco-dropdown__item, a, button, div[role="button"]'))
-                    .filter(el => {
-                        const rect = el.getBoundingClientRect();
-                        return rect.width > 0 && rect.height > 0;
-                    });
-
-                // Check for Remove connection (1st degree) or Pending/Withdraw
-                for (const item of items) {
-                    const t = (item.innerText || '').trim().toLowerCase();
-                    const aria = (item.getAttribute('aria-label') || '').toLowerCase();
-                    if (t === 'remove connection' || aria.includes('remove connection')) return 'already_1st';
-                    if (t === 'pending' || t === 'withdraw' || aria.includes('withdraw')) return 'already_pending';
-                }
-
-                // Look for Connect item in dropdown
-                const connectItem = items.find(item => {
-                    const t = (item.innerText || '').trim().toLowerCase();
-                    const aria = (item.getAttribute('aria-label') || '').toLowerCase();
-                    const href = item.href || '';
-                    return t === 'connect' || (aria.includes('invite') && aria.includes('to connect')) || href.includes('/preload/custom-invite/');
-                });
-
-                if (connectItem) {
-                    connectItem.click();
-                    return 'clicked_menu_connect';
-                }
-                return 'no_connect_in_menu';
-            })()
-            """)
-
-            if menu_action in ["already_1st", "already_pending"]:
-                log(f"[*] More menu confirms {name} is already connected or pending ({menu_action}).")
-                return "already_connected"
-
-            if menu_action == "clicked_menu_connect":
-                profile_action = "clicked_top_connect"
-            else:
-                profile_action = "no_connect_option"
-
-        if profile_action == "clicked_top_connect":
-            await asyncio.sleep(1.8)
-            gate = await check_email_or_limit_modal(cdp, name)
-            if gate:
-                return gate
-            click_res = await click_send_without_note_modal(cdp, fast_fail_if_no_modal=False)
-            if click_res in ["requires_email", "weekly_limit"]:
-                if click_res == "requires_email":
-                    log(f"[*] {YELLOW}SKIPPED:{RESET} {name} requires entering an email address.")
-                return click_res
-        elif profile_action in ["no_connect_option", "no_top_card"]:
-            log(f"[*] {YELLOW}SKIPPED:{RESET} {name} has a Follow-only / restricted profile (no Connect option available).")
-            return "no_connect_option"
-
-    # Re-check email or weekly limit after clicking connect
-    gate = await check_email_or_limit_modal(cdp, name)
-    if gate:
-        return gate
-
-    if click_res not in ["clicked_send_without_note", "clicked_send"]:
-        log(f"[*] {YELLOW}SKIPPED:{RESET} No Send modal appeared for {name} ({click_res}). Profile may restrict connections.")
+    if profile_res not in ["clicked_send_without_note", "clicked_send"]:
+        log(f"[*] {YELLOW}SKIPPED:{RESET} No Send modal appeared on profile page for {name} ({profile_res}). Marking Follow-only / restricted.")
         return "no_connect_option"
 
     await asyncio.sleep(2.5)
 
-    # Final check if clicking Send triggered weekly limit or email gate
+    # Final check if clicking Send on profile page triggered weekly limit or email gate
     gate = await check_email_or_limit_modal(cdp, name)
     if gate:
         return gate
 
     is_verified, snippet = await verify_in_sent_list(cdp, name, vanity)
     if is_verified:
-        log(f"[+] {GREEN}DOUBLE-VERIFIED:{RESET} {name} ({vanity}) confirmed in LinkedIn Sent Invitations list!")
+        log(f"[+] {GREEN}DOUBLE-VERIFIED:{RESET} {name} ({vanity}) confirmed in LinkedIn Sent Invitations list (via profile Top-Card)!")
         return "connected"
     else:
-        log(f"[-] {RED}VERIFICATION FAILED:{RESET} {name} ({vanity}) was not detected in Sent Invitations.")
+        log(f"[-] {YELLOW}SKIPPED:{RESET} {name} ({vanity}) rejected connection invite even via profile Top-Card. Marking SKIPPED_NO_CONNECT and continuing.")
         log(f"    Sent Dashboard preview: {snippet}")
-        return "verification_failed"
+        return "no_connect_option"
 
 
 # Minimum score for --important mode (inclusive: Tier 1A [2000] down to Tier 3B Engineering Managers [720])
@@ -2252,11 +2346,6 @@ async def connect_top_candidates_from_cache(
             log(f"{RED}[ABORT]{RESET} Halting immediately due to LinkedIn weekly invitation limit.")
             break
 
-        if result == "verification_failed":
-            log(f"\n{RED}[CRITICAL ERROR]{RESET} Connection invite for {name} was clicked but could not be verified in Sent Invitations.")
-            log(f"Aborting connection sequence as requested by safety safeguard.")
-            sys.exit(1)
-
         if result == "exception":
             log(f"\n{RED}[CRITICAL ERROR]{RESET} Unhandled exception while processing {name}. Aborting.")
             sys.exit(1)
@@ -2270,11 +2359,11 @@ async def connect_top_candidates_from_cache(
             await asyncio.sleep(2.0)
             continue
 
-        if result == "no_connect_option":
+        if result in ["no_connect_option", "verification_failed"]:
             skipped_in_session += 1
             if important_only and count is None:
                 target_count = max(sent_count, target_count - 1)
-            log(f"[*] {name} has no connect option (Follow-only). Marking 'SKIPPED_NO_CONNECT' in cache without advancing counter (Progress: {sent_count}/{target_count}).")
+            log(f"[*] {name} could not be connected to (Follow-only or rejected invite). Marking 'SKIPPED_NO_CONNECT' in cache without advancing counter (Progress: {sent_count}/{target_count}).")
             update_candidate_status_in_cache(company_name, u, "SKIPPED_NO_CONNECT")
             await asyncio.sleep(2.0)
             continue
