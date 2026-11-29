@@ -163,8 +163,21 @@ async def send_invite_to_candidate(cdp: CDPClient, candidate: Dict[str, Any]) ->
         return "weekly_limit"
 
     # Privacy check (email required)
-    if any(k in page_text for k in ["please enter their email", "enter an email", "verify this member knows you"]):
+    has_email_prompt = await cdp.eval("""
+    (() => {
+        const body = document.body ? document.body.innerText.toLowerCase() : '';
+        const emailInput = document.querySelector('input[type="email"], input#email, input[name="email"]');
+        return !!emailInput || body.includes('please enter their email') || body.includes('verify this member knows you') || body.includes('enter an email');
+    })()
+    """)
+    if has_email_prompt:
         log(f"[*] {YELLOW}SKIPPED:{RESET} {name} requires entering an email address.")
+        await cdp.eval("""
+        (() => {
+            const closeBtn = document.querySelector('button[aria-label="Dismiss"], button[aria-label="Close"], .artdeco-modal__dismiss');
+            if (closeBtn) closeBtn.click();
+        })()
+        """)
         return "requires_email"
 
     # Already connected / pending
@@ -256,6 +269,24 @@ async def send_invite_to_candidate(cdp: CDPClient, candidate: Dict[str, Any]) ->
 
         if click_res == "clicked_profile_connect":
             await asyncio.sleep(1.5)
+            # Check if modal asks for email
+            profile_email_prompt = await cdp.eval("""
+            (() => {
+                const body = document.body ? document.body.innerText.toLowerCase() : '';
+                const emailInput = document.querySelector('input[type="email"], input#email, input[name="email"]');
+                return !!emailInput || body.includes('please enter their email') || body.includes('verify this member knows you') || body.includes('enter an email');
+            })()
+            """)
+            if profile_email_prompt:
+                log(f"[*] {YELLOW}SKIPPED:{RESET} {name}'s connect modal requires an email address.")
+                await cdp.eval("""
+                (() => {
+                    const closeBtn = document.querySelector('button[aria-label="Dismiss"], button[aria-label="Close"], .artdeco-modal__dismiss');
+                    if (closeBtn) closeBtn.click();
+                })()
+                """)
+                return "requires_email"
+
             # Dismiss note modal by clicking "Send without a note"
             await cdp.eval("""
             (() => {

@@ -651,8 +651,22 @@ async def send_invite_to_candidate(cdp: ResilientCDPClient, candidate: Dict[str,
         log(f"{RED}[!] ALERT: LinkedIn Weekly Invitation Limit reached! Halting immediately.{RESET}")
         return "weekly_limit"
 
-    if any(k in page_text for k in ["please enter their email", "enter an email", "verify this member knows you"]):
+    # Privacy check (email required)
+    has_email_prompt = await cdp.eval("""
+    (() => {
+        const body = document.body ? document.body.innerText.toLowerCase() : '';
+        const emailInput = document.querySelector('input[type="email"], input#email, input[name="email"]');
+        return !!emailInput || body.includes('please enter their email') || body.includes('verify this member knows you') || body.includes('enter an email');
+    })()
+    """)
+    if has_email_prompt:
         log(f"[*] {YELLOW}SKIPPED:{RESET} {name} requires entering an email address.")
+        await cdp.eval("""
+        (() => {
+            const closeBtn = document.querySelector('button[aria-label="Dismiss"], button[aria-label="Close"], .artdeco-modal__dismiss');
+            if (closeBtn) closeBtn.click();
+        })()
+        """)
         return "requires_email"
 
     if "already connected" in page_text or "invitation sent" in page_text or "pending" in page_text:
@@ -740,6 +754,24 @@ async def send_invite_to_candidate(cdp: ResilientCDPClient, candidate: Dict[str,
 
         if click_res == "clicked_profile_connect":
             await asyncio.sleep(1.5)
+            # Check if modal asks for email
+            profile_email_prompt = await cdp.eval("""
+            (() => {
+                const body = document.body ? document.body.innerText.toLowerCase() : '';
+                const emailInput = document.querySelector('input[type="email"], input#email, input[name="email"]');
+                return !!emailInput || body.includes('please enter their email') || body.includes('verify this member knows you') || body.includes('enter an email');
+            })()
+            """)
+            if profile_email_prompt:
+                log(f"[*] {YELLOW}SKIPPED:{RESET} {name}'s connect modal requires an email address.")
+                await cdp.eval("""
+                (() => {
+                    const closeBtn = document.querySelector('button[aria-label="Dismiss"], button[aria-label="Close"], .artdeco-modal__dismiss');
+                    if (closeBtn) closeBtn.click();
+                })()
+                """)
+                return "requires_email"
+
             await cdp.eval("""
             (() => {
                 const btns = Array.from(document.querySelectorAll('button'));
