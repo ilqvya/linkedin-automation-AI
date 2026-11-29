@@ -11,13 +11,14 @@ This module reads `~/.linkedscript/<company_name>_employees.txt`, connects to to
 
 * **`PENDING`**: Candidate is queued for invitation.
 * **`CONNECTED`**: Invite sent and double-verified in Sent Invitations dashboard.
-* **`ALREADY_CONTACT`**: Candidate is already in your contacts (skipped without advancing quota).
+* **`ALREADY_CONTACT`**: Candidate is already in your contacts or has a pending invite (skipped without advancing quota).
 * **`SKIPPED_EMAIL`**: Candidate requires private email address (skipped without advancing quota).
+* **`SKIPPED_NO_CONNECT`**: Candidate has a Follow-only / restricted profile with no Connect option (skipped without advancing quota).
 
 ## Rules & Safeguards
 
-1. **Sent Dashboard Verification**: Navigates to `/mynetwork/invitation-manager/sent/` after each invite. Aborts immediately if not verified.
-2. **Anti-Bot Cadence**: 1 minute (60s) base + 1 to 2 minutes random timeout with millisecond precision (`round(60.0 + random.uniform(60.0, 120.0), 3)`).
-3. **No Notes**: Plain connection requests only ("Send without a note").
-4. **Auto-Dismiss Email Gates**: Closes email modal and skips candidate.
-5. **Atomic Cache Updates**: Writes changes back to `~/.linkedscript/<company>_employees.txt` after each candidate.
+1. **Sent Dashboard Verification (Vanity Slug + Full Name)**: Navigates to `/mynetwork/invitation-manager/sent/` after each invite and polls for React hydration. Matches the candidate's unique `/in/<vanity>` link or full first+last name. Aborts immediately if a clicked invite fails to appear.
+2. **Top-Card Scoped Profile Fallback**: When falling back from `/preload/custom-invite/` to a profile page, strictly scopes button queries to the main profile top card (`main section:first-of-type`) so it never clicks "Connect" on strangers in the "People also viewed" sidebar, and properly opens the `"More"` dropdown menu for Creator Mode profiles.
+3. **Anti-Bot Cadence**: 1 minute (60s) base + 1 to 2 minutes random timeout with millisecond precision (`round(60.0 + random.uniform(60.0, 120.0), 3)`).
+4. **No Notes**: Plain connection requests only ("Send without a note").
+5. **Atomic Cache Updates**: Writes changes back to `~/.linkedscript/<company>_employees.txt` atomically via `.tmp` rename after each candidate.
