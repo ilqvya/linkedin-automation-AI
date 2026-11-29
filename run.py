@@ -698,7 +698,7 @@ def calculate_smart_score(
     raw_at_matches = re.findall(r"(?:\bat\s+|(?<!\w)@\s*)([a-z0-9][^\n|•,;()]*)", hl_lower)
     company_at_matches = [
         m.strip() for m in raw_at_matches
-        if m.strip() and not m.strip().startswith(non_company_at_prefixes) and co_lower not in m.lower()
+        if m.strip() and "@" not in m and not m.strip().startswith(non_company_at_prefixes) and co_lower not in m.lower()
     ]
     if company_at_matches and not in_headline and not in_current_line:
         return False, 0, f"Excluded (Headline states another company: {company_at_matches[0][:30]})"
