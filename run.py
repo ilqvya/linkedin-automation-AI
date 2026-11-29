@@ -107,7 +107,7 @@ def normalize_profile_url(url: str) -> str:
 # ==============================================================================
 
 def load_global_state() -> Dict[str, Any]:
-    state = {"connected": [], "skipped": [], "last_run": None}
+    state: Dict[str, Any] = {"connected": [], "skipped": [], "statuses": {}, "last_run": None}
     for path in [LEGACY_STATE_FILE, STATE_FILE]:
         if os.path.exists(path):
             try:
@@ -117,10 +117,14 @@ def load_global_state() -> Dict[str, Any]:
                         norm = normalize_profile_url(u)
                         if norm not in state["connected"]:
                             state["connected"].append(norm)
+                        state["statuses"][norm.lower()] = "CONNECTED"
                     for u in data.get("skipped", []):
                         norm = normalize_profile_url(u)
                         if norm not in state["skipped"]:
                             state["skipped"].append(norm)
+                        state["statuses"].setdefault(norm.lower(), "SKIPPED_EMAIL")
+                    for k, v in data.get("statuses", {}).items():
+                        state["statuses"][normalize_profile_url(k).lower()] = v
             except Exception:
                 pass
     return state
@@ -129,6 +133,7 @@ def load_global_state() -> Dict[str, Any]:
 def save_global_state(url: str, status: str):
     state = load_global_state()
     norm = normalize_profile_url(url)
+    state["statuses"][norm.lower()] = status
     if status in ["CONNECTED", "ALREADY_CONTACT"]:
         if norm not in state["connected"]:
             state["connected"].append(norm)
@@ -150,10 +155,9 @@ def load_known_statuses(company_name: str) -> Dict[str, str]:
     """
     known: Dict[str, str] = {}
     global_state = load_global_state()
-    for u in global_state.get("connected", []):
-        known[normalize_profile_url(u).lower()] = "CONNECTED"
-    for u in global_state.get("skipped", []):
-        known[normalize_profile_url(u).lower()] = "SKIPPED_EMAIL"
+    for u_lower, st in global_state.get("statuses", {}).items():
+        if st != "PENDING":
+            known[u_lower] = st
 
     for c in load_cached_employees(company_name):
         norm = normalize_profile_url(c["url"]).lower()
@@ -288,6 +292,17 @@ def get_page_tabs() -> list:
         return []
 
 
+def cleanup_profile_locks():
+    """Removes stale Chromium SingletonLock/Socket/Cookie files left behind after SIGKILL."""
+    for lock_name in ["SingletonLock", "SingletonSocket", "SingletonCookie"]:
+        lock_path = os.path.join(PROFILE_DIR, lock_name)
+        if os.path.lexists(lock_path):
+            try:
+                os.unlink(lock_path)
+            except Exception:
+                pass
+
+
 def kill_existing_brave():
     log("[*] Terminating existing Brave processes associated with automation...")
     try:
@@ -324,6 +339,8 @@ def kill_existing_brave():
             pass
         time.sleep(0.8)
 
+    cleanup_profile_locks()
+
 
 def close_tab(tab_id: str) -> bool:
     try:
@@ -335,7 +352,7 @@ def close_tab(tab_id: str) -> bool:
         return False
 
 
-def enforce_single_tab(preferred_url_contains: str = "linkedin.com") -> Optional[Dict[str, Any]]:
+def enforce_single_tab(preferred_url_contains: str = "linkedin.com", allow_restart: bool = True) -> Optional[Dict[str, Any]]:
     page_tabs = get_page_tabs()
     if not page_tabs:
         return None
@@ -357,16 +374,21 @@ def enforce_single_tab(preferred_url_contains: str = "linkedin.com") -> Optional
         if t.get("id") != primary_tab.get("id"):
             close_tab(t.get("id"))
 
-    time.sleep(0.6)
+    for _ in range(6):
+        time.sleep(0.4)
+        remaining_tabs = get_page_tabs()
+        if len(remaining_tabs) == 1:
+            log(f"[{GREEN}✓{RESET}] Safeguard enforced: Extra tabs closed. Exactly 1 tab remaining.")
+            return remaining_tabs[0]
+
     remaining_tabs = get_page_tabs()
-    if len(remaining_tabs) == 1:
-        log(f"[{GREEN}✓{RESET}] Safeguard enforced: Extra tabs closed. Exactly 1 tab remaining.")
-        return remaining_tabs[0]
+    if not allow_restart or not remaining_tabs:
+        return remaining_tabs[0] if remaining_tabs else None
 
     log(f"[{YELLOW}!{RESET}] Extra tabs persistent. Restarting Brave to guarantee single-window state...")
     kill_existing_brave()
     launch_brave()
-    return enforce_single_tab()
+    return enforce_single_tab(preferred_url_contains, allow_restart=False)
 
 
 def launch_brave():
@@ -379,6 +401,7 @@ def launch_brave():
 
     log(f"[*] Starting fresh Brave instance with isolated profile ({PROFILE_DIR})...")
     os.makedirs(PROFILE_DIR, exist_ok=True)
+    cleanup_profile_locks()
 
     cmd = [
         "open", "-n", "-a", "/Applications/Brave Browser.app",
@@ -404,7 +427,7 @@ def launch_brave():
         if is_cdp_available():
             page_tabs = get_page_tabs()
             if len(page_tabs) > 1:
-                enforce_single_tab()
+                enforce_single_tab(allow_restart=False)
             log(f"[{GREEN}OK{RESET}] Fresh Brave session connected with strictly 1 window & tab!")
             return
 
@@ -495,10 +518,14 @@ class ResilientCDPClient:
         return val.get("value")
 
     async def navigate(self, url: str, wait_sec: float = 3.4):
-        enforce_single_tab()
+        tab_before = enforce_single_tab()
+        if tab_before and self.ws_url and tab_before.get("webSocketDebuggerUrl") != self.ws_url:
+            await self.close()
         await self.call("Page.navigate", {"url": url})
         await asyncio.sleep(wait_sec)
-        enforce_single_tab()
+        tab_after = enforce_single_tab()
+        if tab_after and self.ws_url and tab_after.get("webSocketDebuggerUrl") != self.ws_url:
+            await self.close()
 
 
 async def check_and_verify_login(cdp: ResilientCDPClient, run_checklist: bool = False) -> bool:
@@ -662,9 +689,19 @@ def calculate_smart_score(
         return False, 0, "Excluded (External Partner/Agency)"
 
     # If Headline explicitly says "at <OtherCompany>" or "@ <OtherCompany>" and does NOT mention target_company
-    at_matches = re.findall(r"(?:\bat\s+|@\s*)([a-z0-9][^\n|•,;()]*)", hl_lower)
-    if at_matches and not in_headline and not in_current_line:
-        return False, 0, f"Excluded (Headline states another company: {at_matches[0].strip()[:30]})"
+    non_company_at_prefixes = (
+        "scale", "large", "heart", "speed", "work", "home", "all", "least", "most",
+        "first", "last", "once", "glance", "a ", "an ", "the ", "our ", "my ", "your ",
+        "high ", "low ", "full ", "peak ", "top ", "risk", "ease", "hand", "length",
+        "night", "noon", "present", "times", "university", "college", "school", "best"
+    )
+    raw_at_matches = re.findall(r"(?:\bat\s+|(?<!\w)@\s*)([a-z0-9][^\n|•,;()]*)", hl_lower)
+    company_at_matches = [
+        m.strip() for m in raw_at_matches
+        if m.strip() and not m.strip().startswith(non_company_at_prefixes) and co_lower not in m.lower()
+    ]
+    if company_at_matches and not in_headline and not in_current_line:
+        return False, 0, f"Excluded (Headline states another company: {company_at_matches[0][:30]})"
 
     # If a Current: line exists and explicitly specifies a DIFFERENT company (and not target_company)
     if current_lines and not in_current_line:
@@ -836,7 +873,14 @@ async def resolve_company_facet(cdp: ResilientCDPClient, company_name: str) -> O
                 return a.href.split('?')[0];
             }}
         }}
-        // 2. Fallback to first company link inside main search results
+        // 2. Prefix/word match (e.g. "Mozilla" -> "Mozilla Corporation" or "Block" -> "Block, Inc.")
+        for (const a of links) {{
+            const firstLine = ((a.innerText || '').split('\\n')[0] || '').trim().toLowerCase();
+            if (firstLine.startsWith(target + ' ') || firstLine.startsWith(target + ',') || target.startsWith(firstLine + ' ')) {{
+                return a.href.split('?')[0];
+            }}
+        }}
+        // 3. Fallback to first company link inside main search results
         for (const a of links) {{
             const text = (a.innerText || '').trim();
             if (text.length > 0) return a.href.split('?')[0];
@@ -856,8 +900,15 @@ async def resolve_company_facet(cdp: ResilientCDPClient, company_name: str) -> O
     (() => {
         const main = document.querySelector('main') || document.body;
         const links = Array.from(main.querySelectorAll('a[href*="currentCompany="]'));
-        for (const a of links) {
+        // Prefer COMPANY_PAGE_CANNED_SEARCH or links without pastCompany filter
+        const sortedLinks = links.sort((a, b) => {
+            const aClean = a.href.includes('COMPANY_PAGE_CANNED_SEARCH') && !a.href.includes('pastCompany=') ? 0 : 1;
+            const bClean = b.href.includes('COMPANY_PAGE_CANNED_SEARCH') && !b.href.includes('pastCompany=') ? 0 : 1;
+            return aClean - bClean;
+        });
+        for (const a of sortedLinks) {
             try {
+                if (a.href.includes('pastCompany=')) continue;
                 const u = new URL(a.href);
                 const cc = u.searchParams.get('currentCompany');
                 if (cc && cc.startsWith('[')) return cc;
@@ -876,12 +927,14 @@ async def resolve_company_facet(cdp: ResilientCDPClient, company_name: str) -> O
 
 
 async def parse_cards_on_page(cdp: ResilientCDPClient) -> List[Dict[str, str]]:
-    """Extracts candidate profile card data from the current LinkedIn search page (ignoring mutual connection links)."""
+    """Extracts candidate profile card data from the current LinkedIn search page (ignoring mutual connection links, pronouns, and badges)."""
     js = """
     (() => {
         const results = [];
         const seen = new Set();
         const anchors = Array.from(document.querySelectorAll("a[href*='/in/']"));
+        const noiseLineRe = /^(?:•?\\s*(?:1st|2nd|3rd\\+?)\\b|(?:she\\/her|he\\/him|they\\/them|she\\/they|he\\/they|ze\\/zir)\\b|(?:connect|message|follow|pending|verified profile)\\b)/i;
+
         for (const a of anchors) {
             const rawHref = a.href.split('?')[0];
             if (!rawHref.includes('/in/') || rawHref.endsWith('/in/') || rawHref.includes('unavailable')) continue;
@@ -895,13 +948,13 @@ async def parse_cards_on_page(cdp: ResilientCDPClient) -> List[Dict[str, str]]:
             const container = a.closest('[role="listitem"], li') || a.parentElement;
             const fullText = container ? container.innerText.trim() : anchorText;
             const lines = anchorText.split('\\n').map(l => l.trim()).filter(Boolean);
-            let name = lines[0] ? lines[0].replace(/\\s*•\\s*.*$/, '').trim() : '';
-            let headline = lines[1] || '';
-            let location = lines[2] || '';
-            if (headline.includes('1st') || headline.includes('2nd') || headline.includes('3rd')) {
-                headline = lines[2] || '';
-                location = lines[3] || '';
-            }
+            let name = lines[0] ? lines[0].replace(/\\s*•\\s*.*$/, '').replace(/\\s*\\((?:she|he|they)\\/.*\\)$/i, '').trim() : '';
+
+            // Filter out degree badges, standalone pronoun lines, and button text to find true headline & location
+            const contentLines = lines.slice(1).filter(l => !noiseLineRe.test(l));
+            let headline = contentLines[0] || '';
+            let location = contentLines[1] || '';
+
             results.push({
                 url: rawHref,
                 name: name,
@@ -916,11 +969,16 @@ async def parse_cards_on_page(cdp: ResilientCDPClient) -> List[Dict[str, str]]:
     return await cdp.eval(js) or []
 
 
-async def scan_all_employees_to_cache(cdp: ResilientCDPClient, company_name: str) -> List[Dict[str, Any]]:
+async def scan_all_employees_to_cache(
+    cdp: ResilientCDPClient,
+    company_name: str,
+    force_rescan: bool = False
+) -> List[Dict[str, Any]]:
     """
     Scans ALL employees for the given company using a single classic company filter search
     (NO role keywords on LinkedIn search - avoids LinkedIn's AI search and dumps the full company list),
-    then sorts and prioritizes all employees locally by title and saves to ~/.linkedscript/<company>_employees.txt.
+    supports page-level checkpoint resume from /tmp/<slug>_employees_raw.json,
+    and on completion (or Ctrl+C interrupt) sorts locally by title and saves to ~/.linkedscript/<company>_employees.txt.
     """
     slug = get_company_slug(company_name)
     raw_tmp_path = f"/tmp/{slug}_employees_raw.json"
@@ -939,7 +997,31 @@ async def scan_all_employees_to_cache(cdp: ResilientCDPClient, company_name: str
     log(f"Final persistent destination: {final_cache_path}")
     log(f"=======================================================\n")
 
-    company_facet = await resolve_company_facet(cdp, company_name)
+    all_scanned_map: Dict[str, Dict[str, Any]] = {}
+    start_page = 1
+    company_facet = None
+
+    # Resume from /tmp/ checkpoint if available and not forced to start from scratch
+    if not force_rescan and os.path.exists(raw_tmp_path):
+        try:
+            with open(raw_tmp_path, "r", encoding="utf-8") as f:
+                ckpt = json.load(f)
+            if isinstance(ckpt, dict) and ckpt.get("company", "").lower() == company_name.lower().strip():
+                for c in ckpt.get("candidates", []):
+                    u_key = normalize_profile_url(c["url"]).lower()
+                    if u_key in known_statuses:
+                        c["status"] = known_statuses[u_key]
+                    all_scanned_map[u_key] = c
+                start_page = int(ckpt.get("last_page", 0)) + 1
+                company_facet = ckpt.get("company_facet")
+                if all_scanned_map and start_page <= 100:
+                    log(f"[{GREEN}RESUME{RESET}] Resuming interrupted scan from Page {start_page}/100 ({len(all_scanned_map)} employees already in /tmp/)...")
+        except Exception:
+            all_scanned_map = {}
+            start_page = 1
+
+    if not company_facet:
+        company_facet = await resolve_company_facet(cdp, company_name)
     has_facet = bool(company_facet)
 
     if has_facet:
@@ -951,125 +1033,142 @@ async def scan_all_employees_to_cache(cdp: ResilientCDPClient, company_name: str
         base_search_url = f"https://www.linkedin.com/search/results/people/?keywords={enc_co}&origin=CLUSTER_EXPANSION"
         log(f"[*] Using cluster expansion company search: {base_search_url}")
 
-    all_scanned_map: Dict[str, Dict[str, Any]] = {}
     consecutive_empty_pages = 0
+    interrupted = False
 
-    # LinkedIn classic search supports up to 100 pages (10 results per page = up to 1,000 employees)
-    for page in range(1, 101):
-        search_url = base_search_url if page == 1 else f"{base_search_url}&page={page}"
+    try:
+        # LinkedIn classic search supports up to 100 pages (10 results per page = up to 1,000 employees)
+        for page in range(start_page, 101):
+            search_url = base_search_url if page == 1 else f"{base_search_url}&page={page}"
 
-        await cdp.navigate(search_url, wait_sec=random.uniform(3.2, 4.6))
+            await cdp.navigate(search_url, wait_sec=random.uniform(3.2, 4.6))
 
-        # Smooth human scroll to bottom so all 10 cards and the Next pagination button render
-        scroll_steps = random.randint(3, 4)
-        for _ in range(scroll_steps):
-            scroll_px = random.randint(500, 750)
-            await cdp.eval(f"window.scrollBy(0, {scroll_px});")
-            await asyncio.sleep(random.uniform(0.25, 0.45))
+            # Smooth human scroll to bottom so all 10 cards and the Next pagination button render
+            scroll_steps = random.randint(3, 4)
+            for _ in range(scroll_steps):
+                scroll_px = random.randint(500, 750)
+                await cdp.eval(f"window.scrollBy(0, {scroll_px});")
+                await asyncio.sleep(random.uniform(0.25, 0.45))
 
-        page_state = await cdp.eval("""
-        (() => {
-            const body = document.body ? document.body.innerText.toLowerCase() : '';
-            const url = window.location.href.toLowerCase();
-            const nextBtn = Array.from(document.querySelectorAll('button')).find(
-                b => (b.innerText || '').trim() === 'Next' || (b.getAttribute('aria-label') || '') === 'Next'
-            );
-            return {
-                body,
-                url,
-                hasNext: !!(nextBtn && !nextBtn.disabled)
-            };
-        })()
-        """) or {}
+            page_state = await cdp.eval("""
+            (() => {
+                const body = document.body ? document.body.innerText.toLowerCase() : '';
+                const url = window.location.href.toLowerCase();
+                const nextBtn = Array.from(document.querySelectorAll('button')).find(
+                    b => (b.innerText || '').trim() === 'Next' || (b.getAttribute('aria-label') || '') === 'Next'
+                );
+                return {
+                    body,
+                    url,
+                    hasNext: !!(nextBtn && !nextBtn.disabled)
+                };
+            })()
+            """) or {}
 
-        body_text = page_state.get("body", "")
-        curr_url = page_state.get("url", "")
-        has_next = page_state.get("hasNext", False)
+            body_text = page_state.get("body", "")
+            curr_url = page_state.get("url", "")
+            has_next = page_state.get("hasNext", False)
 
-        # Check for LinkedIn Commercial Use Limit or Security Checkpoint
-        if "commercial use limit" in body_text or "/checkpoint/" in curr_url:
-            log(f"{RED}[!] ALERT: LinkedIn search limit or checkpoint detected! Saving collected profiles immediately...{RESET}")
-            break
-
-        if "no results found" in body_text or "try removing filters" in body_text:
-            log(f"    Page {page}: No further results.")
-            break
-
-        cards = await parse_cards_on_page(cdp)
-        new_on_page = 0
-
-        for card in cards:
-            norm_u = normalize_profile_url(card["url"])
-            u_key = norm_u.lower()
-            if u_key in all_scanned_map:
-                continue
-
-            is_valid, score, tier_name = calculate_smart_score(
-                card.get("name", ""),
-                card.get("headline", ""),
-                card.get("full", ""),
-                company_name,
-                enforced_company_facet=has_facet
-            )
-
-            if not is_valid or score <= 0:
-                continue
-
-            full_meta = (card.get("full", "") + " " + card.get("headline", "")).lower()
-            if u_key in known_statuses:
-                initial_status = known_statuses[u_key]
-            elif "• 1st" in full_meta or "1st degree" in full_meta:
-                initial_status = "ALREADY_CONTACT"
-            else:
-                initial_status = "PENDING"
-
-            card["url"] = norm_u
-            card["target_company"] = company_name
-            card["score"] = score
-            card["tier"] = tier_name
-            card["status"] = initial_status
-
-            all_scanned_map[u_key] = card
-            new_on_page += 1
-
-        log(f"    Page {page}/100: +{new_on_page} employees dumped (Total in /tmp/: {len(all_scanned_map)})")
-
-        # Flush raw progress to /tmp/ on every page
-        try:
-            with open(raw_tmp_path, "w", encoding="utf-8") as f:
-                json.dump(list(all_scanned_map.values()), f, indent=2)
-        except Exception:
-            pass
-
-        if not cards or new_on_page == 0:
-            consecutive_empty_pages += 1
-            if consecutive_empty_pages >= 2:
-                log(f"    [>] No more new profiles found after page {page}. Ending scan.")
+            # Check for LinkedIn Commercial Use Limit or Security Checkpoint
+            if "commercial use limit" in body_text or "/checkpoint/" in curr_url:
+                log(f"{RED}[!] ALERT: LinkedIn search limit or checkpoint detected! Saving collected profiles immediately...{RESET}")
                 break
-        else:
-            consecutive_empty_pages = 0
 
-        if not has_next:
-            log(f"    [>] Reached last page of search results (page {page}).")
-            break
+            if "no results found" in body_text or "try removing filters" in body_text:
+                log(f"    Page {page}: No further results.")
+                break
 
-        # Anti-bot breather every 15 search pages
-        if page % 15 == 0:
-            breather = round(random.uniform(10.0, 15.0), 1)
-            log(f"    [*] Anti-bot search breather: pausing {breather}s after {page} pages...")
-            await asyncio.sleep(breather)
-        else:
-            await asyncio.sleep(random.uniform(1.0, 2.0))
+            cards = await parse_cards_on_page(cdp)
+            new_on_page = 0
+
+            for card in cards:
+                norm_u = normalize_profile_url(card["url"])
+                u_key = norm_u.lower()
+                if u_key in all_scanned_map:
+                    continue
+
+                is_valid, score, tier_name = calculate_smart_score(
+                    card.get("name", ""),
+                    card.get("headline", ""),
+                    card.get("full", ""),
+                    company_name,
+                    enforced_company_facet=has_facet
+                )
+
+                if not is_valid or score <= 0:
+                    continue
+
+                full_meta = (card.get("full", "") + " " + card.get("headline", "")).lower()
+                if u_key in known_statuses:
+                    initial_status = known_statuses[u_key]
+                elif "• 1st" in full_meta or "1st degree" in full_meta:
+                    initial_status = "ALREADY_CONTACT"
+                else:
+                    initial_status = "PENDING"
+
+                card["url"] = norm_u
+                card["target_company"] = company_name
+                card["score"] = score
+                card["tier"] = tier_name
+                card["status"] = initial_status
+
+                all_scanned_map[u_key] = card
+                new_on_page += 1
+
+            log(f"    Page {page}/100: +{new_on_page} employees dumped (Total in /tmp/: {len(all_scanned_map)})")
+
+            # Flush raw checkpoint to /tmp/ on every page
+            try:
+                with open(raw_tmp_path, "w", encoding="utf-8") as f:
+                    json.dump({
+                        "company": company_name,
+                        "company_facet": company_facet,
+                        "last_page": page,
+                        "candidates": list(all_scanned_map.values())
+                    }, f, indent=2)
+            except Exception:
+                pass
+
+            if not cards or new_on_page == 0:
+                consecutive_empty_pages += 1
+                if consecutive_empty_pages >= 2:
+                    log(f"    [>] No more new profiles found after page {page}. Ending scan.")
+                    break
+            else:
+                consecutive_empty_pages = 0
+
+            if not has_next:
+                log(f"    [>] Reached last page of search results (page {page}).")
+                break
+
+            # Anti-bot breather every 15 search pages
+            if page % 15 == 0:
+                breather = round(random.uniform(10.0, 15.0), 1)
+                log(f"    [*] Anti-bot search breather: pausing {breather}s after {page} pages...")
+                await asyncio.sleep(breather)
+            else:
+                await asyncio.sleep(random.uniform(1.0, 2.0))
+
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        interrupted = True
+        log(f"\n{YELLOW}[!] Scan interrupted by user (Ctrl+C). Sorting and saving {len(all_scanned_map)} collected employees so far...{RESET}")
 
     # Locally sort all collected employees by title seniority score
     candidate_list = list(all_scanned_map.values())
     candidate_list.sort(key=lambda x: x["score"], reverse=True)
 
-    save_employees_to_txt(sorted_tmp_path, candidate_list)
-    shutil.copyfile(sorted_tmp_path, final_cache_path)
+    if candidate_list:
+        save_employees_to_txt(sorted_tmp_path, candidate_list)
+        shutil.copyfile(sorted_tmp_path, final_cache_path)
+
+    if not interrupted and os.path.exists(raw_tmp_path):
+        try:
+            os.remove(raw_tmp_path)
+        except Exception:
+            pass
 
     log(f"\n{BOLD}{GREEN}======================================================{RESET}")
-    log(f"{BOLD}{GREEN}  ✓ FULL SCAN & LOCAL SORT COMPLETE!                  {RESET}")
+    log(f"{BOLD}{GREEN}  ✓ {'PARTIAL' if interrupted else 'FULL'} SCAN & LOCAL SORT COMPLETE!                  {RESET}")
     log(f"{BOLD}{GREEN}  Total unique verified employees: {len(candidate_list)}              {RESET}")
     log(f"{BOLD}{GREEN}  Cached file saved: {final_cache_path} {RESET}")
     log(f"{BOLD}{GREEN}======================================================{RESET}\n")
@@ -1077,6 +1176,9 @@ async def scan_all_employees_to_cache(cdp: ResilientCDPClient, company_name: str
     log("Top 15 prioritized candidates in the cache file:")
     for i, c in enumerate(candidate_list[:15], 1):
         log(f"  {i}. [{c['tier']} | Score {c['score']} | {c['status']}] {c['name']} — {c['headline'][:65]}")
+
+    if interrupted:
+        sys.exit(0)
 
     return candidate_list
 
@@ -1170,10 +1272,14 @@ async def check_email_or_limit_modal(cdp: ResilientCDPClient, name: str) -> Opti
 
 
 async def click_send_without_note_modal(cdp: ResilientCDPClient) -> str:
-    """Polls up to 4.5s for the 'Add a note / Send without a note' dialog and clicks Send."""
-    for _ in range(4):
+    """
+    Polls up to 5.5s for the 'Add a note / Send without a note' dialog (or the
+    2-step 'How do you know [Name]?' radio dialog) and clicks Send without a note.
+    """
+    for _ in range(5):
         res = await cdp.eval("""
         (() => {
+            // 1. Check for 'Send without a note' / 'Send now'
             const btns = Array.from(document.querySelectorAll('button, a'));
             const sendNoNote = btns.find(b => {
                 const t = (b.innerText || '').trim().toLowerCase();
@@ -1184,19 +1290,44 @@ async def click_send_without_note_modal(cdp: ResilientCDPClient) -> str:
                 sendNoNote.click();
                 return 'clicked_send_without_note';
             }
-            const dialogSend = Array.from(document.querySelectorAll('[role="dialog"] button, .artdeco-modal button')).find(b => {
-                const t = (b.innerText || '').trim().toLowerCase();
-                return t === 'send' && !b.disabled;
-            });
-            if (dialogSend) {
-                dialogSend.click();
-                return 'clicked_send';
+
+            // 2. Check for 'How do you know ...?' radio prompt inside a modal
+            const dialog = document.querySelector('[role="dialog"], .artdeco-modal');
+            if (dialog) {
+                const radios = Array.from(dialog.querySelectorAll('input[type="radio"], label'));
+                const otherLabel = radios.find(el => {
+                    const t = (el.innerText || el.getAttribute('value') || '').trim().toLowerCase();
+                    return t === 'other' || t === 'colleague' || t.includes('done business');
+                });
+                if (otherLabel) {
+                    otherLabel.click();
+                    const connectStepBtn = Array.from(dialog.querySelectorAll('button')).find(b => {
+                        const t = (b.innerText || '').trim().toLowerCase();
+                        return (t === 'connect' || t === 'continue' || t === 'next') && !b.disabled;
+                    });
+                    if (connectStepBtn) {
+                        connectStepBtn.click();
+                        return 'answered_how_do_you_know';
+                    }
+                }
+
+                const dialogSend = Array.from(dialog.querySelectorAll('button')).find(b => {
+                    const t = (b.innerText || '').trim().toLowerCase();
+                    return t === 'send' && !b.disabled;
+                });
+                if (dialogSend) {
+                    dialogSend.click();
+                    return 'clicked_send';
+                }
             }
             return 'not_found';
         })()
         """)
         if res in ["clicked_send_without_note", "clicked_send"]:
             return res
+        if res == "answered_how_do_you_know":
+            await asyncio.sleep(1.2)
+            continue
         await asyncio.sleep(1.1)
     return "not_found"
 
@@ -1218,12 +1349,8 @@ async def send_invite_to_candidate(cdp: ResilientCDPClient, candidate: Dict[str,
     if gate:
         return gate
 
-    page_text = (await cdp.eval("document.body ? document.body.innerText : ''") or "").lower()
-    if "already connected" in page_text or "invitation sent" in page_text or "pending" in page_text:
-        log(f"[*] Already connected or pending invite for {name}. Skipping.")
-        return "already_connected"
-
-    # 2. Try clicking "Send without a note" on custom-invite page
+    # 2. Try clicking "Send without a note" on custom-invite page FIRST
+    #    (Never check 'pending' on full document.body.innerText, which includes the Messaging overlay!)
     click_res = await click_send_without_note_modal(cdp)
 
     # 3. Fallback: Visit profile page and use strictly scoped Top-Card buttons (never sidebar!)
@@ -1573,7 +1700,7 @@ async def main_unified():
             else:
                 log(f"[*] No existing cache found for {company_name}. Starting FULL company scan...")
 
-            await scan_all_employees_to_cache(cdp, company_name)
+            await scan_all_employees_to_cache(cdp, company_name, force_rescan=force_rescan)
 
         # Step 3: Double-Verified Auto-Connector (reads & updates ~/.linkedscript/)
         await connect_top_candidates_from_cache(cdp, company_name, connection_count)
@@ -1583,7 +1710,11 @@ async def main_unified():
 
 
 def main():
-    asyncio.run(main_unified())
+    try:
+        asyncio.run(main_unified())
+    except KeyboardInterrupt:
+        print(f"\n{YELLOW}[!] Stopped by user (Ctrl+C). Exiting cleanly.{RESET}\n")
+        sys.exit(0)
 
 
 if __name__ == "__main__":
