@@ -20,13 +20,18 @@ Single-file, anti-bot resilient LinkedIn employee scanner, seniority ranker, and
 ## Quick Start
 
 ```bash
-# Connect to top 5 ranked employees at Shopify (scans on first run, uses cache on subsequent runs)
+# Default (--important): Connects to ALL candidates with Score >= 720 (Tier 1A down to Tier 3B Engineering Managers)
+python3 linkedin-connector.py "Shopify"
+python3 linkedin-connector.py "Shopify" --important
+
+# Fixed Count: Connect to top 5 ranked employees at Shopify (scans on first run, uses cache on subsequent runs)
 python3 linkedin-connector.py "Shopify" 5
 
-# Connect to top 10 ranked employees at Mozilla
+# Fixed Count: Connect to top 10 ranked employees at Mozilla
 python3 linkedin-connector.py "Mozilla" 10
 
 # Force a fresh full company re-scan (while preserving already connected/skipped statuses)
+python3 linkedin-connector.py "Shopify" --rescan
 python3 linkedin-connector.py "Shopify" 5 --rescan
 
 # Scan and build/update the employee cache only (without sending connection invites)

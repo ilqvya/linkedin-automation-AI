@@ -1941,9 +1941,39 @@ async def send_invite_to_candidate(cdp: ResilientCDPClient, candidate: Dict[str,
         return "verification_failed"
 
 
-async def connect_top_candidates_from_cache(cdp: ResilientCDPClient, company_name: str, count: int):
+# Minimum score for --important mode (inclusive: Tier 1A [2000] down to Tier 3B Engineering Managers [720])
+IMPORTANT_MIN_SCORE = 720
+
+
+def score_cached_candidate(c: Dict[str, Any], company_name: str) -> Tuple[bool, int, str]:
+    """Evaluates a cached candidate dictionary and returns (is_valid, score, tier_name)."""
+    full_hl = c.get("headline", "")
+    hl_parts = [p.strip() for p in full_hl.split("|") if p.strip()]
+    raw_loc = hl_parts[-1] if len(hl_parts) > 1 else ""
+    return calculate_smart_score(
+        c.get("name", ""),
+        full_hl,
+        full_hl,
+        company_name,
+        enforced_company_facet=True,
+        location=raw_loc
+    )
+
+
+async def connect_top_candidates_from_cache(
+    cdp: ResilientCDPClient,
+    company_name: str,
+    count: Optional[int] = None,
+    important_only: bool = False
+):
     """
-    Reads ~/.linkedscript/<company>_employees.txt and sends invites to top PENDING candidates in order.
+    Reads ~/.linkedscript/<company>_employees.txt and sends invites to PENDING candidates in order.
+    Modes:
+      - `important_only=True` (`--important` or default when only company name is specified):
+        Connects to ALL PENDING candidates with Score >= 720 (Tier 1A down to Tier 3B inclusive),
+        while skipping all candidates scored below 720.
+      - `count=<N>` (explicit number of connections specified):
+        Connects to the top N PENDING candidates from the cache.
     Updates the 4th column in the txt file live:
       - CONNECTED: Invitation confirmed in Sent list.
       - ALREADY_CONTACT: Already 1st-degree or pending.
@@ -1961,24 +1991,59 @@ async def connect_top_candidates_from_cache(cdp: ResilientCDPClient, company_nam
     # Sync any known global connected/skipped URLs into the cache before starting
     known_statuses = load_known_statuses(company_name)
 
+    # Annotate each candidate with their live calculated score & tier
+    for c in candidates:
+        _, score, tier_name = score_cached_candidate(c, company_name)
+        c["score"] = score
+        c["tier"] = tier_name
+
+    if important_only:
+        eligible_candidates = [c for c in candidates if c.get("score", 0) >= IMPORTANT_MIN_SCORE]
+        low_score_skipped = len(candidates) - len(eligible_candidates)
+        pending_eligible = sum(
+            1 for c in eligible_candidates
+            if c.get("status", "PENDING").upper() == "PENDING"
+            and normalize_profile_url(c["url"]).lower() not in known_statuses
+        )
+        target_count = pending_eligible if count is None else min(count, pending_eligible)
+        mode_desc = f"--important mode (Score >= {IMPORTANT_MIN_SCORE} inclusive, skipping {low_score_skipped} lower-scored profiles)"
+    else:
+        eligible_candidates = candidates
+        low_score_skipped = 0
+        target_count = count if count is not None else 10
+        mode_desc = f"Fixed count mode (Top {target_count} NEW connections)"
+
     log(f"\n=======================================================")
-    log(f"Stage 3: Connecting to Top {count} Candidates from Cache")
+    log(f"Stage 3: Connecting to Candidates from Cache")
     log(f"Cache File: {cache_path}")
-    log(f"Goal: Send exactly {count} NEW invitations (updates 4th column in cache)")
+    log(f"Selection Mode: {mode_desc}")
+    if important_only:
+        log(f"Eligible Pool (Score >= {IMPORTANT_MIN_SCORE}): {len(eligible_candidates)} total | {target_count} PENDING to connect | {low_score_skipped} skipped (< {IMPORTANT_MIN_SCORE})")
+    else:
+        log(f"Goal: Send {target_count} NEW invitations (updates 4th column in cache)")
     log(f"Cadence: 1 minute + 1-2m randomized timeout (ms precision)")
     log(f"=======================================================")
+
+    if important_only and target_count == 0:
+        log(f"[{GREEN}DONE{RESET}] All important candidates (Score >= {IMPORTANT_MIN_SCORE}) have already been processed! (0 PENDING remaining)")
+        return
 
     sent_count = 0
     candidate_idx = 0
 
-    while sent_count < count and candidate_idx < len(candidates):
-        c = candidates[candidate_idx]
+    while sent_count < target_count and candidate_idx < len(eligible_candidates):
+        c = eligible_candidates[candidate_idx]
         candidate_idx += 1
 
         u = normalize_profile_url(c["url"])
         u_key = u.lower()
         name = c.get("name", "Unknown")
         status = c.get("status", "PENDING").upper()
+        score = c.get("score", 0)
+        tier = c.get("tier", "Unknown")
+
+        if important_only and score < IMPORTANT_MIN_SCORE:
+            continue
 
         if status == "PENDING" and u_key in known_statuses:
             status = known_statuses[u_key]
@@ -1986,18 +2051,19 @@ async def connect_top_candidates_from_cache(cdp: ResilientCDPClient, company_nam
 
         # Skip non-pending without advancing counter
         if status != "PENDING":
-            log(f"[*] Skipping {name}: status is '{status}' in cache. (Progress: {sent_count}/{count})")
+            log(f"[*] Skipping {name} [{tier} | Score {score}]: status is '{status}' in cache. (Progress: {sent_count}/{target_count})")
             continue
 
         # Check search badge for 1st degree
         headline_meta = c.get("headline", "").lower()
         if "• 1st" in headline_meta or "1st degree" in headline_meta:
-            log(f"[*] Skipping {name}: 1st-degree connection already in your contacts. (Progress: {sent_count}/{count})")
+            log(f"[*] Skipping {name}: 1st-degree connection already in your contacts. (Progress: {sent_count}/{target_count})")
             update_candidate_status_in_cache(company_name, u, "ALREADY_CONTACT")
             continue
 
         log(f"\n-------------------------------------------------------")
-        log(f"Candidate #{candidate_idx} (Target {sent_count + 1}/{count}): {BOLD}{name}{RESET} @ {company_name}")
+        log(f"Candidate #{candidate_idx} (Target {sent_count + 1}/{target_count}): {BOLD}{name}{RESET} @ {company_name}")
+        log(f"Tier & Score: {CYAN}{tier} (Score: {score}){RESET}")
         log(f"Headline: {c.get('headline', '')[:75]}")
         log(f"-------------------------------------------------------")
 
@@ -2021,19 +2087,19 @@ async def connect_top_candidates_from_cache(cdp: ResilientCDPClient, company_nam
             sys.exit(1)
 
         if result == "requires_email":
-            log(f"[*] {name} requires private email. Marking 'SKIPPED_EMAIL' in cache without advancing counter (Progress: {sent_count}/{count}).")
+            log(f"[*] {name} requires private email. Marking 'SKIPPED_EMAIL' in cache without advancing counter (Progress: {sent_count}/{target_count}).")
             update_candidate_status_in_cache(company_name, u, "SKIPPED_EMAIL")
             await asyncio.sleep(2.0)
             continue
 
         if result == "no_connect_option":
-            log(f"[*] {name} has no connect option (Follow-only). Marking 'SKIPPED_NO_CONNECT' in cache without advancing counter (Progress: {sent_count}/{count}).")
+            log(f"[*] {name} has no connect option (Follow-only). Marking 'SKIPPED_NO_CONNECT' in cache without advancing counter (Progress: {sent_count}/{target_count}).")
             update_candidate_status_in_cache(company_name, u, "SKIPPED_NO_CONNECT")
             await asyncio.sleep(2.0)
             continue
 
         if result == "already_connected":
-            log(f"[*] {name} is already in contacts/pending. Marking 'ALREADY_CONTACT' in cache without advancing counter (Progress: {sent_count}/{count}).")
+            log(f"[*] {name} is already in contacts/pending. Marking 'ALREADY_CONTACT' in cache without advancing counter (Progress: {sent_count}/{target_count}).")
             update_candidate_status_in_cache(company_name, u, "ALREADY_CONTACT")
             await asyncio.sleep(2.0)
             continue
@@ -2042,10 +2108,10 @@ async def connect_top_candidates_from_cache(cdp: ResilientCDPClient, company_nam
             update_candidate_status_in_cache(company_name, u, "CONNECTED")
             sent_count += 1
             log(f"[+] {GREEN}SUCCESS:{RESET} Marked '{name}' as CONNECTED in {cache_path}")
-            log(f"[+] Total sent in this session: {sent_count}/{count}")
+            log(f"[+] Total sent in this session: {sent_count}/{target_count}")
 
-            if sent_count >= count:
-                log(f"\n[DONE] Successfully achieved target goal of {count} sent connections!")
+            if sent_count >= target_count:
+                log(f"\n[DONE] Successfully achieved target goal of {sent_count} sent connections!")
                 break
 
             # 1 minute + 1 to 2 minute random timeout with millisecond precision
@@ -2064,8 +2130,8 @@ async def connect_top_candidates_from_cache(cdp: ResilientCDPClient, company_nam
                 log(f"    ... {remaining:.1f}s remaining before next invite")
                 await asyncio.sleep(min(30.0, remaining))
 
-    if sent_count < count:
-        log(f"\n{YELLOW}[NOTICE]{RESET} Processed all candidates in cache. Total sent: {sent_count}/{count}.")
+    if sent_count < target_count:
+        log(f"\n{YELLOW}[NOTICE]{RESET} Processed all eligible candidates in cache. Total sent: {sent_count}/{target_count}.")
 
 
 # ==============================================================================
@@ -2153,6 +2219,9 @@ def show_cache_status(company_name: str):
     status_counts: Dict[str, int] = {}
     tier_counts: Dict[str, int] = {}
     geo_counts: Dict[str, int] = {}
+    important_total = 0
+    important_pending = 0
+    important_connected = 0
 
     for c in candidates:
         st = c.get("status", "PENDING").upper()
@@ -2161,9 +2230,16 @@ def show_cache_status(company_name: str):
         full_hl = c.get("headline", "")
         hl_parts = [p.strip() for p in full_hl.split("|") if p.strip()]
         raw_loc = hl_parts[-1] if len(hl_parts) > 1 else ""
-        _, _, tier_name = calculate_smart_score(
+        _, score, tier_name = calculate_smart_score(
             c.get("name", ""), full_hl, full_hl, company_name, enforced_company_facet=True, location=raw_loc
         )
+        if score >= IMPORTANT_MIN_SCORE:
+            important_total += 1
+            if st == "PENDING":
+                important_pending += 1
+            elif st == "CONNECTED":
+                important_connected += 1
+
         base_tier = tier_name.split(" (")[0]
         tier_counts[base_tier] = tier_counts.get(base_tier, 0) + 1
 
@@ -2174,7 +2250,8 @@ def show_cache_status(company_name: str):
     print(f"\n{BOLD}{BLUE}======================================================{RESET}")
     print(f"{BOLD}{BLUE}  Cache Status & Analytics: {company_name} ({len(candidates)} total){RESET}")
     print(f"{BOLD}{BLUE}======================================================{RESET}")
-    print(f"File: {CYAN}{cache_path}{RESET}\n")
+    print(f"File: {CYAN}{cache_path}{RESET}")
+    print(f"Important Pool (--important, Score >= {IMPORTANT_MIN_SCORE}): {BOLD}{important_total}{RESET} total ({GREEN}{important_pending} PENDING{RESET}, {CYAN}{important_connected} CONNECTED{RESET})\n")
 
     print(f"{BOLD}1. Connection Status Breakdown:{RESET}")
     for st, cnt in sorted(status_counts.items(), key=lambda x: x[1], reverse=True):
@@ -2193,14 +2270,18 @@ def show_cache_status(company_name: str):
 def parse_args():
     """
     Flexible CLI parser supporting both positional and flagged syntax:
-      - Positional: python3 linkedin-connector.py "Shopify" 5
-      - Flagged:    python3 linkedin-connector.py --company "Shopify" --count 5
-      - Modifiers:  --rescan (forces fresh 9-shard scrape), --resort (fast local re-sort),
-                    --scan-only (scans and builds cache without connecting),
-                    --status / --stats (prints offline cache breakdown)
+      - Default (--important): python3 linkedin-connector.py "Shopify"
+      - Explicit --important:  python3 linkedin-connector.py "Shopify" --important
+      - Explicit count:        python3 linkedin-connector.py "Shopify" 5
+      - Flagged count:         python3 linkedin-connector.py --company "Shopify" --count 5
+      - Modifiers:             --important (connects all candidates with Score >= 720 inclusive),
+                               --rescan (forces fresh 9-shard scrape), --resort (fast local re-sort),
+                               --scan-only (scans and builds cache without connecting),
+                               --status / --stats (prints offline cache breakdown)
     """
     company = None
-    count = 10
+    count: Optional[int] = None
+    important_only = False
     force_rescan = False
     do_resort = False
     scan_only = False
@@ -2218,6 +2299,9 @@ def parse_args():
         elif arg in ["--count", "-n"] and i + 1 < len(args):
             count = int(args[i + 1])
             i += 2
+        elif arg in ["--important", "-i"]:
+            important_only = True
+            i += 1
         elif arg in ["--rescan", "-r", "--fresh"]:
             force_rescan = True
             i += 1
@@ -2242,24 +2326,31 @@ def parse_args():
         except ValueError:
             pass
 
+    # Default to --important mode (Score >= 720 inclusive) when only company name is specified
+    # without an explicit number of connections.
+    if count is None and not important_only:
+        important_only = True
+
     if not company:
         print(f"\n{BOLD}{RED}[ERROR] Missing company name argument.{RESET}")
         print(f"\n{BOLD}Usage:{RESET}")
-        print("  python3 linkedin-connector.py <company_name> [number_of_connections] [--rescan] [--scan-only] [--resort] [--status]")
-        print("  python3 linkedin-connector.py --company <company_name> --count <number_of_connections>")
+        print("  python3 linkedin-connector.py <company_name> [--important | <number_of_connections>] [--rescan] [--scan-only] [--resort] [--status]")
+        print("  python3 linkedin-connector.py --company <company_name> [--important | --count <number_of_connections>]")
         print(f"\n{BOLD}Examples:{RESET}")
-        print('  python3 linkedin-connector.py "Shopify" 5')
+        print('  python3 linkedin-connector.py "Shopify"               # Default: --important (connects all with Score >= 720)')
+        print('  python3 linkedin-connector.py "Shopify" --important   # Explicit: connects all with Score >= 720')
+        print('  python3 linkedin-connector.py "Shopify" 5             # Connects to top 5 candidates')
         print('  python3 linkedin-connector.py "Shopify" --resort')
         print('  python3 linkedin-connector.py "Shopify" --status')
         print('  python3 linkedin-connector.py "Mozilla" --scan-only --rescan\n')
         sys.exit(1)
 
-    return company, count, force_rescan, do_resort, scan_only, show_status
+    return company, count, important_only, force_rescan, do_resort, scan_only, show_status
 
 
 async def main_unified():
     """Main asynchronous execution flow coordinating browser setup, scan, and connection."""
-    company_name, connection_count, force_rescan, do_resort, scan_only, show_status = parse_args()
+    company_name, connection_count, important_only, force_rescan, do_resort, scan_only, show_status = parse_args()
     cache_path = get_cache_filepath(company_name)
 
     # Standalone offline modes: exit immediately without launching Brave
@@ -2270,11 +2361,18 @@ async def main_unified():
         show_cache_status(company_name)
         return
 
+    if scan_only:
+        mode_str = "Scan Only (Build Cache)"
+    elif important_only:
+        mode_str = f"--important (Connect ALL with Score >= {IMPORTANT_MIN_SCORE} inclusive, skip < {IMPORTANT_MIN_SCORE})"
+    else:
+        mode_str = f"Fixed Count ({connection_count} invites)"
+
     print(f"\n{BOLD}{BLUE}======================================================{RESET}")
     print(f"{BOLD}{BLUE}       LinkedIn Automation AI - Unified Engine         {RESET}")
     print(f"{BOLD}{BLUE}======================================================{RESET}")
     print(f"• Target Company: {BOLD}{company_name}{RESET}")
-    print(f"• Mode: {BOLD}{'Scan Only (Build Cache)' if scan_only else f'Scan & Connect ({connection_count} invites)'}{RESET}")
+    print(f"• Mode: {BOLD}{mode_str}{RESET}")
     print(f"• Persistent Cache File: {CYAN}{cache_path}{RESET}")
     print(f"• Cadence: 1 minute + 1-2m randomized timeout (ms precision)")
     print(f"• Strict Safeguard: Single Window / Single Tab")
@@ -2303,7 +2401,8 @@ async def main_unified():
             log(f"[{GREEN}CACHE HIT{RESET}] Found existing employee file: {cache_path}")
             log(f"[*] Total in cache: {len(existing)} | Pending: {pending_count} | Connected: {connected_count}")
             log(f"[*] Skipping scan. Proceeding directly to connection loop from cache.")
-            log(f"    (To force a new full scan, pass the --rescan flag: python3 linkedin-connector.py '{company_name}' {connection_count} --rescan)\n")
+            rescan_hint_arg = "--important" if important_only else str(connection_count)
+            log(f"    (To force a new full scan, pass the --rescan flag: python3 linkedin-connector.py '{company_name}' {rescan_hint_arg} --rescan)\n")
         else:
             if (force_rescan or scan_only) and has_cache:
                 log(f"[*] Re-scanning all employees for {company_name} (preserving historical statuses)...")
@@ -2318,7 +2417,12 @@ async def main_unified():
             return
 
         # Step 3: Double-Verified Auto-Connector (reads & updates ~/.linkedscript/)
-        await connect_top_candidates_from_cache(cdp, company_name, connection_count)
+        await connect_top_candidates_from_cache(
+            cdp,
+            company_name,
+            count=connection_count,
+            important_only=important_only
+        )
 
     finally:
         await cdp.close()
