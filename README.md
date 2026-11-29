@@ -98,14 +98,14 @@ python3 linkedin-connector.py "Shopify" --status
 * Sorted employee lists are stored in `~/.linkedscript/<company_name>_employees.txt` as a 4-column Tab-Separated file (TSV):
   ```text
   # Full Name	LinkedIn URL	Headline	Status
-  Tuesday Laporte	https://www.linkedin.com/in/tuesday-laporte-09955765	Head of Talent Acquisition, GTM & Support at Shopify	PENDING
-  Ben Baker-Ostiguy	https://www.linkedin.com/in/benjaminbaker-ostiguy	Senior Recruiter @ Shopify	CONNECTED
+  Tuesday Laporte	https://www.linkedin.com/in/tuesday-laporte-09955765	Head of Talent Acquisition, GTM & Support at Shopify	CONNECTION NO SENT
+  Ben Baker-Ostiguy	https://www.linkedin.com/in/benjaminbaker-ostiguy	Senior Recruiter @ Shopify	CONNECTION SENT
   John Smith	https://www.linkedin.com/in/johnsmith	Technical Recruiter at Shopify	SKIPPED_EMAIL
   Alex Brown	https://www.linkedin.com/in/alexbrown	Staff Engineer at Shopify	ALREADY_CONTACT
   ```
 * **4th Column Live Statuses:**
-  * `PENDING`: Queued for connection.
-  * `CONNECTED`: Invite sent ("Send without a note") and double-verified in `https://www.linkedin.com/mynetwork/invitation-manager/sent/`.
+  * `CONNECTION NO SENT`: Queued for connection (invitation not sent yet).
+  * `CONNECTION SENT`: Invite sent ("Send without a note") and double-verified in `https://www.linkedin.com/mynetwork/invitation-manager/sent/`.
   * `ALREADY_CONTACT`: Already a 1st-degree contact or pending invite (skipped without advancing your target counter).
   * `SKIPPED_EMAIL`: Profile requires entering an email address (skipped without advancing your target counter).
   * `SKIPPED_NO_CONNECT`: Follow-only / restricted profile with no Connect option (skipped without advancing your target counter).

@@ -44,7 +44,7 @@ File Formats:
 -------------
 ~/.linkedscript/<company_name>_employees.txt
   Tab-Separated Values (TSV): Full Name \t LinkedIn URL \t Headline \t Status
-  Status values: PENDING, CONNECTED, ALREADY_CONTACT, SKIPPED_EMAIL, SKIPPED_NO_CONNECT
+  Status values: CONNECTION NO SENT, CONNECTION SENT, ALREADY_CONTACT, SKIPPED_EMAIL, SKIPPED_NO_CONNECT
 """
 
 import os
@@ -134,6 +134,19 @@ def normalize_profile_url(url: str) -> str:
 # Format: Name \t URL \t Headline \t Status
 # ==============================================================================
 
+def normalize_status(raw_status: str) -> str:
+    """
+    Normalizes candidate status strings, migrating legacy 'CONNECTED' -> 'CONNECTION SENT'
+    and legacy 'PENDING' -> 'CONNECTION NO SENT'.
+    """
+    st = (raw_status or "").strip().upper()
+    if st in ("CONNECTED", "CONNECTION SENT", "CONNECTION_SENT"):
+        return "CONNECTION SENT"
+    if st in ("", "PENDING", "CONNECTION NO SENT", "CONNECTION NOT SENT", "CONNECTION_NO_SENT"):
+        return "CONNECTION NO SENT"
+    return st
+
+
 def load_global_state() -> Dict[str, Any]:
     state: Dict[str, Any] = {"connected": [], "skipped": [], "statuses": {}, "last_run": None}
     for path in [LEGACY_STATE_FILE, STATE_FILE]:
@@ -145,14 +158,14 @@ def load_global_state() -> Dict[str, Any]:
                         norm = normalize_profile_url(u)
                         if norm not in state["connected"]:
                             state["connected"].append(norm)
-                        state["statuses"][norm.lower()] = "CONNECTED"
+                        state["statuses"][norm.lower()] = "CONNECTION SENT"
                     for u in data.get("skipped", []):
                         norm = normalize_profile_url(u)
                         if norm not in state["skipped"]:
                             state["skipped"].append(norm)
                         state["statuses"].setdefault(norm.lower(), "SKIPPED_EMAIL")
                     for k, v in data.get("statuses", {}).items():
-                        state["statuses"][normalize_profile_url(k).lower()] = v
+                        state["statuses"][normalize_profile_url(k).lower()] = normalize_status(v)
             except Exception:
                 pass
     return state
@@ -162,11 +175,12 @@ def save_global_state(url: str, status: str):
     """Atomically persists candidate status to the global connect_state.json file."""
     state = load_global_state()
     norm = normalize_profile_url(url)
-    state["statuses"][norm.lower()] = status
-    if status in ["CONNECTED", "ALREADY_CONTACT"]:
+    norm_status = normalize_status(status)
+    state["statuses"][norm.lower()] = norm_status
+    if norm_status in ["CONNECTION SENT", "ALREADY_CONTACT"]:
         if norm not in state["connected"]:
             state["connected"].append(norm)
-    elif status in ["SKIPPED_EMAIL", "SKIPPED_NO_CONNECT"]:
+    elif norm_status in ["SKIPPED_EMAIL", "SKIPPED_NO_CONNECT"]:
         if norm not in state["skipped"]:
             state["skipped"].append(norm)
     state["last_run"] = datetime.now().isoformat()
@@ -181,31 +195,34 @@ def save_global_state(url: str, status: str):
 
 def load_known_statuses(company_name: str) -> Dict[str, str]:
     """
-    Loads all known non-PENDING statuses from both the existing company cache file
+    Loads all known non-'CONNECTION NO SENT' statuses from both the existing company cache file
     and global state files so --rescan never wipes historical progress.
     """
     known: Dict[str, str] = {}
     global_state = load_global_state()
     for u_lower, st in global_state.get("statuses", {}).items():
-        if st != "PENDING":
-            known[u_lower] = st
+        norm_st = normalize_status(st)
+        if norm_st != "CONNECTION NO SENT":
+            known[u_lower] = norm_st
 
     for c in load_cached_employees(company_name):
         norm = normalize_profile_url(c["url"]).lower()
-        st = c.get("status", "PENDING").upper()
-        if st != "PENDING":
-            known[norm] = st
+        norm_st = normalize_status(c.get("status", "CONNECTION NO SENT"))
+        if norm_st != "CONNECTION NO SENT":
+            known[norm] = norm_st
 
     return known
 
 
 # Status precedence when merging duplicate profile entries in a TXT cache file
 STATUS_PRIORITY: Dict[str, int] = {
+    "CONNECTION SENT": 5,
     "CONNECTED": 5,
     "ALREADY_CONTACT": 4,
     "SKIPPED_EMAIL": 3,
     "SKIPPED_NO_CONNECT": 2,
     "ERROR": 1,
+    "CONNECTION NO SENT": 0,
     "PENDING": 0
 }
 
@@ -218,7 +235,7 @@ def deduplicate_txt_cache_file(filepath: str) -> Tuple[int, int]:
       2. Exact (Full Name + Base Headline) signature (in case a person has multiple vanity/ID URLs).
     If a duplicate is found:
       - Keeps the highest-ranked (first) position in the file.
-      - Preserves the highest-priority connection status (e.g. CONNECTED > ALREADY_CONTACT > SKIPPED > PENDING).
+      - Preserves the highest-priority connection status (e.g. CONNECTION SENT > ALREADY_CONTACT > SKIPPED > CONNECTION NO SENT).
       - Keeps the most detailed headline (e.g. with '| Location' attached).
     Atomically rewrites the file if any duplicates or unnormalized URLs are found.
     Returns: (unique_count, duplicates_removed_count)
@@ -244,7 +261,7 @@ def deduplicate_txt_cache_file(filepath: str) -> Tuple[int, int]:
                 name = parts[0].replace("\t", " ").strip()
                 url = normalize_profile_url(parts[1].strip())
                 headline = parts[2].replace("\t", " ").strip()
-                status = (parts[3].strip() if len(parts) >= 4 else "PENDING").upper()
+                status = normalize_status(parts[3].strip() if len(parts) >= 4 else "CONNECTION NO SENT")
 
                 url_key = url.lower()
                 base_hl = headline.split("|")[0].strip().lower()
@@ -309,7 +326,7 @@ def load_cached_employees(company_name: str) -> List[Dict[str, Any]]:
                     name = parts[0].strip()
                     url = normalize_profile_url(parts[1].strip())
                     headline = parts[2].strip()
-                    status = parts[3].strip() if len(parts) >= 4 else "PENDING"
+                    status = normalize_status(parts[3].strip() if len(parts) >= 4 else "CONNECTION NO SENT")
                     candidates.append({
                         "name": name,
                         "url": url,
@@ -339,7 +356,7 @@ def save_employees_to_txt(filepath: str, candidates: List[Dict[str, Any]]):
                 display_headline = f"{headline} | {loc}"
             else:
                 display_headline = headline
-            status = c.get("status", "PENDING").strip()
+            status = normalize_status(c.get("status", "CONNECTION NO SENT"))
             f.write(f"{name}\t{url}\t{display_headline}\t{status}\n")
     os.replace(tmp_filepath, filepath)
     deduplicate_txt_cache_file(filepath)
@@ -1586,7 +1603,7 @@ async def scan_all_employees_to_cache(
                     elif "• 1st" in full_meta or "1st degree" in full_meta:
                         initial_status = "ALREADY_CONTACT"
                     else:
-                        initial_status = "PENDING"
+                        initial_status = "CONNECTION NO SENT"
 
                     card["url"] = norm_u
                     card["target_company"] = company_name
@@ -2111,7 +2128,7 @@ async def connect_top_candidates_from_cache(
         low_score_skipped = len(candidates) - len(eligible_candidates)
         pending_eligible = sum(
             1 for c in eligible_candidates
-            if c.get("status", "PENDING").upper() == "PENDING"
+            if normalize_status(c.get("status", "CONNECTION NO SENT")) == "CONNECTION NO SENT"
             and normalize_profile_url(c["url"]).lower() not in known_statuses
         )
         target_count = pending_eligible if count is None else min(count, pending_eligible)
@@ -2127,14 +2144,14 @@ async def connect_top_candidates_from_cache(
     log(f"Cache File: {cache_path}")
     log(f"Selection Mode: {mode_desc}")
     if important_only:
-        log(f"Eligible Pool (Score >= {IMPORTANT_MIN_SCORE}): {len(eligible_candidates)} total | {target_count} PENDING to connect | {low_score_skipped} skipped (< {IMPORTANT_MIN_SCORE})")
+        log(f"Eligible Pool (Score >= {IMPORTANT_MIN_SCORE}): {len(eligible_candidates)} total | {target_count} CONNECTION NO SENT to connect | {low_score_skipped} skipped (< {IMPORTANT_MIN_SCORE})")
     else:
         log(f"Goal: Send {target_count} NEW invitations (updates 4th column in cache)")
     log(f"Cadence: 1 minute + 1-2m randomized timeout (ms precision)")
     log(f"=======================================================")
 
     if important_only and target_count == 0:
-        log(f"[{GREEN}DONE{RESET}] All important candidates (Score >= {IMPORTANT_MIN_SCORE}) have already been processed! (0 PENDING remaining)")
+        log(f"[{GREEN}DONE{RESET}] All important candidates (Score >= {IMPORTANT_MIN_SCORE}) have already been processed! (0 CONNECTION NO SENT remaining)")
         return
 
     sent_count = 0
@@ -2147,19 +2164,19 @@ async def connect_top_candidates_from_cache(
         u = normalize_profile_url(c["url"])
         u_key = u.lower()
         name = c.get("name", "Unknown")
-        status = c.get("status", "PENDING").upper()
+        status = normalize_status(c.get("status", "CONNECTION NO SENT"))
         score = c.get("score", 0)
         tier = c.get("tier", "Unknown")
 
         if important_only and score < IMPORTANT_MIN_SCORE:
             continue
 
-        if status == "PENDING" and u_key in known_statuses:
+        if status == "CONNECTION NO SENT" and u_key in known_statuses:
             status = known_statuses[u_key]
             update_candidate_status_in_cache(company_name, u, status)
 
         # Skip non-pending without advancing counter
-        if status != "PENDING":
+        if status != "CONNECTION NO SENT":
             log(f"[*] Skipping {name} [{tier} | Score {score}]: status is '{status}' in cache. (Progress: {sent_count}/{target_count})")
             continue
 
@@ -2214,9 +2231,9 @@ async def connect_top_candidates_from_cache(
             continue
 
         if result == "connected":
-            update_candidate_status_in_cache(company_name, u, "CONNECTED")
+            update_candidate_status_in_cache(company_name, u, "CONNECTION SENT")
             sent_count += 1
-            log(f"[+] {GREEN}SUCCESS:{RESET} Marked '{name}' as CONNECTED in {cache_path}")
+            log(f"[+] {GREEN}SUCCESS:{RESET} Marked '{name}' as CONNECTION SENT in {cache_path}")
             log(f"[+] Total sent in this session: {sent_count}/{target_count}")
 
             if sent_count >= target_count:
@@ -2292,7 +2309,7 @@ def resort_cache_file(company_name: str):
             location=raw_loc
         )
         if not is_valid or score <= 0:
-            if c.get("status", "PENDING").upper() == "CONNECTED":
+            if normalize_status(c.get("status", "CONNECTION NO SENT")) == "CONNECTION SENT":
                 score = 100
                 tier_name = "Tier 4: Verified Employee (Historical)"
             else:
@@ -2301,6 +2318,7 @@ def resort_cache_file(company_name: str):
 
         c["score"] = score
         c["tier"] = tier_name
+        c["status"] = normalize_status(c.get("status", "CONNECTION NO SENT"))
         valid_candidates.append(c)
 
     valid_candidates.sort(key=lambda x: x["score"], reverse=True)
@@ -2310,7 +2328,7 @@ def resort_cache_file(company_name: str):
     print(f"[{GREEN}OK{RESET}] Re-sorted {len(valid_candidates)} employees and saved to {cache_path}\n")
     print("Top 15 candidates after location-prioritized re-sort:")
     for i, c in enumerate(valid_candidates[:15], 1):
-        print(f"  {i}. [{c.get('tier', 'Unknown')} | Score {c.get('score', 0)} | {c.get('status', 'PENDING')}] {c.get('name')} — {c.get('headline', '')[:65]}")
+        print(f"  {i}. [{c.get('tier', 'Unknown')} | Score {c.get('score', 0)} | {c.get('status', 'CONNECTION NO SENT')}] {c.get('name')} — {c.get('headline', '')[:65]}")
 
 
 def show_cache_status(company_name: str):
@@ -2329,11 +2347,11 @@ def show_cache_status(company_name: str):
     tier_counts: Dict[str, int] = {}
     geo_counts: Dict[str, int] = {}
     important_total = 0
-    important_pending = 0
-    important_connected = 0
+    important_no_sent = 0
+    important_sent = 0
 
     for c in candidates:
-        st = c.get("status", "PENDING").upper()
+        st = normalize_status(c.get("status", "CONNECTION NO SENT"))
         status_counts[st] = status_counts.get(st, 0) + 1
 
         full_hl = c.get("headline", "")
@@ -2344,10 +2362,10 @@ def show_cache_status(company_name: str):
         )
         if score >= IMPORTANT_MIN_SCORE:
             important_total += 1
-            if st == "PENDING":
-                important_pending += 1
-            elif st == "CONNECTED":
-                important_connected += 1
+            if st == "CONNECTION NO SENT":
+                important_no_sent += 1
+            elif st == "CONNECTION SENT":
+                important_sent += 1
 
         base_tier = tier_name.split(" (")[0]
         tier_counts[base_tier] = tier_counts.get(base_tier, 0) + 1
@@ -2360,7 +2378,7 @@ def show_cache_status(company_name: str):
     print(f"{BOLD}{BLUE}  Cache Status & Analytics: {company_name} ({len(candidates)} total){RESET}")
     print(f"{BOLD}{BLUE}======================================================{RESET}")
     print(f"File: {CYAN}{cache_path}{RESET}")
-    print(f"Important Pool (--important, Score >= {IMPORTANT_MIN_SCORE}): {BOLD}{important_total}{RESET} total ({GREEN}{important_pending} PENDING{RESET}, {CYAN}{important_connected} CONNECTED{RESET})\n")
+    print(f"Important Pool (--important, Score >= {IMPORTANT_MIN_SCORE}): {BOLD}{important_total}{RESET} total ({GREEN}{important_no_sent} CONNECTION NO SENT{RESET}, {CYAN}{important_sent} CONNECTION SENT{RESET})\n")
 
     print(f"{BOLD}1. Connection Status Breakdown:{RESET}")
     for st, cnt in sorted(status_counts.items(), key=lambda x: x[1], reverse=True):
@@ -2505,10 +2523,10 @@ async def main_unified():
 
         if has_cache and not force_rescan and not scan_only:
             existing = load_cached_employees(company_name)
-            pending_count = sum(1 for c in existing if c.get("status") == "PENDING")
-            connected_count = sum(1 for c in existing if c.get("status") == "CONNECTED")
+            no_sent_count = sum(1 for c in existing if normalize_status(c.get("status")) == "CONNECTION NO SENT")
+            sent_count = sum(1 for c in existing if normalize_status(c.get("status")) == "CONNECTION SENT")
             log(f"[{GREEN}CACHE HIT{RESET}] Found existing employee file: {cache_path}")
-            log(f"[*] Total in cache: {len(existing)} | Pending: {pending_count} | Connected: {connected_count}")
+            log(f"[*] Total in cache: {len(existing)} | CONNECTION NO SENT: {no_sent_count} | CONNECTION SENT: {sent_count}")
             log(f"[*] Skipping scan. Proceeding directly to connection loop from cache.")
             rescan_hint_arg = "--important" if important_only else str(connection_count)
             log(f"    (To force a new full scan, pass the --rescan flag: python3 linkedin-connector.py '{company_name}' {rescan_hint_arg} --rescan)\n")
