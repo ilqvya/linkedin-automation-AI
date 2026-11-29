@@ -2232,7 +2232,8 @@ async def connect_top_candidates_from_cache(
     cdp: ResilientCDPClient,
     company_name: str,
     count: Optional[int] = None,
-    important_only: bool = False
+    important_only: bool = False,
+    connect_all: bool = False
 ):
     """
     Reads ~/.linkedscript/<company>_employees.txt and sends invites to CONNECTION NO SENT candidates in order.
@@ -2240,8 +2241,11 @@ async def connect_top_candidates_from_cache(
       - `important_only=True` (`--important` or default when only company name is specified):
         Connects to ALL CONNECTION NO SENT candidates with Score >= 720 (Tier 1A down to Tier 3B inclusive),
         while skipping all candidates scored below 720.
+      - `connect_all=True` (`--all`):
+        Connects to ALL CONNECTION NO SENT candidates in the cache file (all scores, no 720 cutoff).
       - `count=<N>` (explicit number of connections specified):
-        Connects to the top N CONNECTION NO SENT candidates from the cache.
+        Connects to up to N CONNECTION NO SENT candidates from the cache (if N exceeds the remaining
+        CONNECTION NO SENT candidates, connects to all available and stops cleanly).
     Updates the 5th column in the txt file live:
       - CONNECTION SENT: Invitation confirmed in Sent list.
       - ALREADY_CONTACT: Already 1st-degree or pending.
@@ -2276,7 +2280,8 @@ async def connect_top_candidates_from_cache(
                 c["status"] = "ALREADY_CONTACT"
                 update_candidate_status_in_cache(company_name, u_norm, "ALREADY_CONTACT")
 
-    if important_only:
+    requested_count = count
+    if important_only and not connect_all:
         eligible_candidates = [c for c in candidates if c.get("score", 0) >= IMPORTANT_MIN_SCORE]
         low_score_skipped = len(candidates) - len(eligible_candidates)
         pending_eligible = sum(
@@ -2285,30 +2290,53 @@ async def connect_top_candidates_from_cache(
         )
         target_count = pending_eligible if count is None else min(count, pending_eligible)
         mode_desc = f"--important mode (Score >= {IMPORTANT_MIN_SCORE} inclusive, skipping {low_score_skipped} lower-scored profiles)"
+    elif connect_all:
+        eligible_candidates = candidates
+        low_score_skipped = 0
+        pending_eligible = sum(
+            1 for c in eligible_candidates
+            if c.get("status", "CONNECTION NO SENT").strip().upper() == "CONNECTION NO SENT"
+        )
+        target_count = pending_eligible if count is None else min(count, pending_eligible)
+        mode_desc = f"--all mode (Connect ALL {target_count} remaining CONNECTION NO SENT profiles across all tiers)"
     else:
         eligible_candidates = candidates
         low_score_skipped = 0
-        target_count = count if count is not None else 10
-        mode_desc = f"Fixed count mode (Top {target_count} NEW connections)"
+        pending_eligible = sum(
+            1 for c in eligible_candidates
+            if c.get("status", "CONNECTION NO SENT").strip().upper() == "CONNECTION NO SENT"
+        )
+        raw_req = count if count is not None else 10
+        target_count = min(raw_req, pending_eligible)
+        if raw_req > pending_eligible:
+            mode_desc = f"Fixed count mode (Requested {raw_req}, capped to {target_count} remaining CONNECTION NO SENT in cache)"
+        else:
+            mode_desc = f"Fixed count mode (Top {target_count} NEW connections)"
 
     log(f"\n=======================================================")
     log(f"Stage 3: Connecting to Candidates from Cache")
     log(f"Cache File: {cache_path}")
     log(f"Selection Mode: {mode_desc}")
-    if important_only:
+    if important_only and not connect_all:
         log(f"Eligible Pool (Score >= {IMPORTANT_MIN_SCORE}): {len(eligible_candidates)} total | {target_count} CONNECTION NO SENT to connect | {low_score_skipped} skipped (< {IMPORTANT_MIN_SCORE})")
+    elif connect_all:
+        log(f"Eligible Pool (All Tiers): {len(eligible_candidates)} total | {target_count} CONNECTION NO SENT to connect")
     else:
         log(f"Goal: Send {target_count} NEW invitations (updates 5th column in cache)")
     log(f"Cadence: Random 3-15m timeout in milliseconds (180,000ms - 900,000ms)")
     log(f"=======================================================")
 
-    if important_only and target_count == 0:
-        log(f"[{GREEN}DONE{RESET}] All important candidates (Score >= {IMPORTANT_MIN_SCORE}) have already been processed! (0 CONNECTION NO SENT remaining)")
+    if target_count == 0:
+        if important_only and not connect_all:
+            log(f"[{GREEN}DONE{RESET}] All important candidates (Score >= {IMPORTANT_MIN_SCORE}) have already been processed! (0 CONNECTION NO SENT remaining)")
+        else:
+            log(f"[{GREEN}DONE{RESET}] All candidates in cache have already been processed! (0 CONNECTION NO SENT remaining)")
         return
 
     sent_count = 0
     skipped_in_session = 0
     candidate_idx = 0
+    dynamic_pool_mode = (important_only or connect_all) and requested_count is None
 
     while sent_count < target_count and candidate_idx < len(eligible_candidates):
         c = eligible_candidates[candidate_idx]
@@ -2320,7 +2348,7 @@ async def connect_top_candidates_from_cache(
         score = c.get("score", 0)
         tier = c.get("tier", "Unknown")
 
-        if important_only and score < IMPORTANT_MIN_SCORE:
+        if important_only and not connect_all and score < IMPORTANT_MIN_SCORE:
             continue
 
         # Skip non-pending without advancing counter
@@ -2352,7 +2380,7 @@ async def connect_top_candidates_from_cache(
 
         if result == "requires_email":
             skipped_in_session += 1
-            if important_only and count is None:
+            if dynamic_pool_mode:
                 target_count = max(sent_count, target_count - 1)
             log(f"[*] {name} requires private email. Marking 'SKIPPED_EMAIL' in cache without advancing counter (Progress: {sent_count}/{target_count}).")
             update_candidate_status_in_cache(company_name, u, "SKIPPED_EMAIL")
@@ -2361,7 +2389,7 @@ async def connect_top_candidates_from_cache(
 
         if result in ["no_connect_option", "verification_failed"]:
             skipped_in_session += 1
-            if important_only and count is None:
+            if dynamic_pool_mode:
                 target_count = max(sent_count, target_count - 1)
             log(f"[*] {name} could not be connected to (Follow-only or rejected invite). Marking 'SKIPPED_NO_CONNECT' in cache without advancing counter (Progress: {sent_count}/{target_count}).")
             update_candidate_status_in_cache(company_name, u, "SKIPPED_NO_CONNECT")
@@ -2370,7 +2398,7 @@ async def connect_top_candidates_from_cache(
 
         if result == "already_connected":
             skipped_in_session += 1
-            if important_only and count is None:
+            if dynamic_pool_mode:
                 target_count = max(sent_count, target_count - 1)
             log(f"[*] {name} is already in contacts/pending. Marking 'ALREADY_CONTACT' in cache without advancing counter (Progress: {sent_count}/{target_count}).")
             update_candidate_status_in_cache(company_name, u, "ALREADY_CONTACT")
@@ -2404,9 +2432,10 @@ async def connect_top_candidates_from_cache(
                 await asyncio.sleep(min(30.0, remaining))
 
     if sent_count < target_count:
-        log(f"\n{YELLOW}[NOTICE]{RESET} Processed all eligible candidates in cache. Total sent: {sent_count}/{target_count} (Skipped during session: {skipped_in_session}).")
-    elif important_only and count is None and skipped_in_session > 0:
-        log(f"\n[{GREEN}DONE{RESET}] Processed all important candidates (Score >= {IMPORTANT_MIN_SCORE}): {sent_count} CONNECTION SENT, {skipped_in_session} skipped.")
+        log(f"\n[{GREEN}DONE{RESET}] Processed all available candidates in cache. Total sent: {sent_count} (Skipped during session: {skipped_in_session}).")
+    elif dynamic_pool_mode and skipped_in_session > 0:
+        pool_label = f"important candidates (Score >= {IMPORTANT_MIN_SCORE})" if (important_only and not connect_all) else "candidates (--all)"
+        log(f"\n[{GREEN}DONE{RESET}] Processed all {pool_label}: {sent_count} CONNECTION SENT, {skipped_in_session} skipped.")
 
 
 # ==============================================================================
@@ -2550,9 +2579,11 @@ def parse_args():
     Flexible CLI parser supporting both positional and flagged syntax:
       - Default (--important): python3 linkedin-connector.py "Shopify"
       - Explicit --important:  python3 linkedin-connector.py "Shopify" --important
+      - Connect ALL (--all):   python3 linkedin-connector.py "Shopify" --all
       - Explicit count:        python3 linkedin-connector.py "Shopify" 5
       - Flagged count:         python3 linkedin-connector.py --company "Shopify" --count 5
       - Modifiers:             --important (connects all candidates with Score >= 720 inclusive),
+                               --all (connects all CONNECTION NO SENT candidates across all tiers),
                                --rescan (forces fresh 8-shard scrape), --resort (fast local re-sort),
                                --scan-only (scans and builds cache without connecting),
                                --status / --stats (prints offline cache breakdown)
@@ -2560,6 +2591,7 @@ def parse_args():
     company = None
     count: Optional[int] = None
     important_only = False
+    connect_all = False
     force_rescan = False
     do_resort = False
     scan_only = False
@@ -2579,6 +2611,9 @@ def parse_args():
             i += 2
         elif arg in ["--important", "-i"]:
             important_only = True
+            i += 1
+        elif arg in ["--all", "-a"]:
+            connect_all = True
             i += 1
         elif arg in ["--rescan", "-r", "--fresh"]:
             force_rescan = True
@@ -2605,30 +2640,31 @@ def parse_args():
             pass
 
     # Default to --important mode (Score >= 720 inclusive) when only company name is specified
-    # without an explicit number of connections.
-    if count is None and not important_only:
+    # without an explicit number of connections or --all.
+    if count is None and not important_only and not connect_all:
         important_only = True
 
     if not company:
         print(f"\n{BOLD}{RED}[ERROR] Missing company name argument.{RESET}")
         print(f"\n{BOLD}Usage:{RESET}")
-        print("  python3 linkedin-connector.py <company_name> [--important | <number_of_connections>] [--rescan] [--scan-only] [--resort] [--status]")
-        print("  python3 linkedin-connector.py --company <company_name> [--important | --count <number_of_connections>]")
+        print("  python3 linkedin-connector.py <company_name> [--important | --all | <number_of_connections>] [--rescan] [--scan-only] [--resort] [--status]")
+        print("  python3 linkedin-connector.py --company <company_name> [--important | --all | --count <number_of_connections>]")
         print(f"\n{BOLD}Examples:{RESET}")
         print('  python3 linkedin-connector.py "Shopify"               # Default: --important (connects all with Score >= 720)')
         print('  python3 linkedin-connector.py "Shopify" --important   # Explicit: connects all with Score >= 720')
+        print('  python3 linkedin-connector.py "Shopify" --all         # Connects to ALL remaining candidates (no score cutoff)')
         print('  python3 linkedin-connector.py "Shopify" 5             # Connects to top 5 candidates')
         print('  python3 linkedin-connector.py "Shopify" --resort')
         print('  python3 linkedin-connector.py "Shopify" --status')
         print('  python3 linkedin-connector.py "Mozilla" --scan-only --rescan\n')
         sys.exit(1)
 
-    return company, count, important_only, force_rescan, do_resort, scan_only, show_status
+    return company, count, important_only, connect_all, force_rescan, do_resort, scan_only, show_status
 
 
 async def main_unified():
     """Main asynchronous execution flow coordinating browser setup, scan, and connection."""
-    company_name, connection_count, important_only, force_rescan, do_resort, scan_only, show_status = parse_args()
+    company_name, connection_count, important_only, connect_all, force_rescan, do_resort, scan_only, show_status = parse_args()
     cache_path = get_cache_filepath(company_name)
 
     # Standalone offline modes: exit immediately without launching Brave
@@ -2641,6 +2677,8 @@ async def main_unified():
 
     if scan_only:
         mode_str = "Scan Only (Build Cache)"
+    elif connect_all:
+        mode_str = "--all (Connect ALL remaining CONNECTION NO SENT candidates across all tiers)"
     elif important_only:
         mode_str = f"--important (Connect ALL with Score >= {IMPORTANT_MIN_SCORE} inclusive, skip < {IMPORTANT_MIN_SCORE})"
     else:
@@ -2679,7 +2717,7 @@ async def main_unified():
             log(f"[{GREEN}CACHE HIT{RESET}] Found existing employee file: {cache_path}")
             log(f"[*] Total in cache: {len(existing)} | CONNECTION NO SENT: {no_sent_count} | CONNECTION SENT: {sent_count}")
             log(f"[*] Skipping scan. Proceeding directly to connection loop from cache.")
-            rescan_hint_arg = "--important" if important_only else str(connection_count)
+            rescan_hint_arg = "--all" if connect_all else ("--important" if important_only else str(connection_count))
             log(f"    (To force a new full scan, pass the --rescan flag: python3 linkedin-connector.py '{company_name}' {rescan_hint_arg} --rescan)\n")
         else:
             if (force_rescan or scan_only) and has_cache:
@@ -2699,7 +2737,8 @@ async def main_unified():
             cdp,
             company_name,
             count=connection_count,
-            important_only=important_only
+            important_only=important_only,
+            connect_all=connect_all
         )
 
     finally:

@@ -24,6 +24,9 @@ Single-file, anti-bot resilient LinkedIn employee scanner, seniority ranker, and
 python3 linkedin-connector.py "Shopify"
 python3 linkedin-connector.py "Shopify" --important
 
+# Connect ALL (--all): Connects to ALL remaining CONNECTION NO SENT candidates across all tiers (no 720 score cutoff)
+python3 linkedin-connector.py "Shopify" --all
+
 # Fixed Count: Connect to top 5 ranked employees at Shopify (scans on first run, uses cache on subsequent runs)
 python3 linkedin-connector.py "Shopify" 5
 
