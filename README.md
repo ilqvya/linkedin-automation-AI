@@ -29,8 +29,14 @@ python3 linkedin-connector.py "Mozilla" 10
 # Force a fresh full company re-scan (while preserving already connected/skipped statuses)
 python3 linkedin-connector.py "Shopify" 5 --rescan
 
+# Scan and build/update the employee cache only (without sending connection invites)
+python3 linkedin-connector.py "Shopify" --scan-only
+
 # Re-score and re-sort an existing cache file locally (tier-safe location booster, no browser needed)
 python3 linkedin-connector.py "Shopify" --resort
+
+# View offline status, geographic, and seniority tier breakdown of a company's cached pool
+python3 linkedin-connector.py "Shopify" --status
 ```
 
 ---
@@ -43,8 +49,8 @@ python3 linkedin-connector.py "Shopify" --resort
 * **Strict Single-Window / Single-Tab Safeguard:** Automatically prunes extra tabs or popups before and after every navigation.
 * **Login Detection:** If you aren't logged into LinkedIn yet, it leaves the Brave window open on the login screen and asks you to log in and re-run the script.
 
-### Stage 2: 8-Shard Geographic & Connection-Degree Full Scan
-* **Bypasses LinkedIn's 1,000-Profile Limit:** Instead of a single query that caps at 100 pages, the engine iterates through 8 focused geographic and connection-degree shards (potential pool of up to 8,000 employees per company):
+### Stage 2: 9-Shard Geographic & Connection-Degree Full Scan
+* **Bypasses LinkedIn's 1,000-Profile Limit:** Instead of a single query that caps at 100 pages, the engine iterates through 9 focused geographic and connection-degree shards (potential pool of up to 9,000 employees per company):
   1. 🇨🇦 **Canada (2nd Degree):** High-acceptance local connections
   2. 🇨🇦 **Canada (3rd+ Degree):** Full sweep of remaining Canadian employees
   3. 🇺🇸 **United States (2nd Degree):** High-value mutual connections in US
@@ -53,6 +59,7 @@ python3 linkedin-connector.py "Shopify" --resort
   6. 🇪🇺 **Europe, UK, Switzerland & Ukraine (3rd+ Degree):** Full European sweep
   7. 🇲🇽 **Mexico:** Single search capturing all Mexico employees
   8. 🇦🇺 🇳🇿 **Australia & New Zealand:** Single search capturing all ANZ employees
+  9. 🌐 **Global / All Locations (Rest of World Fallback):** Captures remaining hubs (Singapore, Japan, Israel, Brazil, or profiles without a country tag) with $O(1)$ deduplication
 * **Instant In-Memory Deduplication:** Uses canonical URL hashing to ensure any profile seen across multiple shards is only recorded once.
 * **Shard & Page-Level Checkpointing:** Automatically saves state to `/tmp/<company>_employees_raw.json` after every page. If interrupted via `Ctrl+C`, it saves all employees gathered so far, and resumes seamlessly on the next run.
 

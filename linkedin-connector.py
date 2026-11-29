@@ -156,6 +156,7 @@ def load_global_state() -> Dict[str, Any]:
 
 
 def save_global_state(url: str, status: str):
+    """Atomically persists candidate status to the global connect_state.json file."""
     state = load_global_state()
     norm = normalize_profile_url(url)
     state["statuses"][norm.lower()] = status
@@ -167,8 +168,10 @@ def save_global_state(url: str, status: str):
             state["skipped"].append(norm)
     state["last_run"] = datetime.now().isoformat()
     try:
-        with open(STATE_FILE, "w", encoding="utf-8") as f:
+        tmp_state = STATE_FILE + ".tmp"
+        with open(tmp_state, "w", encoding="utf-8") as f:
             json.dump(state, f, indent=2)
+        os.replace(tmp_state, STATE_FILE)
     except Exception:
         pass
 
@@ -226,9 +229,10 @@ def load_cached_employees(company_name: str) -> List[Dict[str, Any]]:
 
 
 def save_employees_to_txt(filepath: str, candidates: List[Dict[str, Any]]):
-    """Writes candidates to clean tab-separated text file."""
+    """Atomically writes candidates to a clean 4-column tab-separated text file via temporary file replacement."""
     os.makedirs(os.path.dirname(os.path.abspath(filepath)), exist_ok=True)
-    with open(filepath, "w", encoding="utf-8") as f:
+    tmp_filepath = filepath + ".tmp"
+    with open(tmp_filepath, "w", encoding="utf-8") as f:
         f.write("# Full Name\tLinkedIn URL\tHeadline\tStatus\n")
         for c in candidates:
             name = c.get("name", "Unknown").replace("\t", " ").replace("\n", " ").strip()
@@ -241,6 +245,7 @@ def save_employees_to_txt(filepath: str, candidates: List[Dict[str, Any]]):
                 display_headline = headline
             status = c.get("status", "PENDING").strip()
             f.write(f"{name}\t{url}\t{display_headline}\t{status}\n")
+    os.replace(tmp_filepath, filepath)
 
 
 def update_candidate_status_in_cache(company_name: str, candidate_url: str, new_status: str):
@@ -727,18 +732,26 @@ def get_location_boost(location: str = "", headline: str = "", full_text: str = 
       - Canada (other provinces: Ontario/Toronto, Quebec/Montreal, etc.): +10 points
       - United States (US / Silicon Valley / Seattle / NYC, etc.): +5 points
       - Other / Global / Unknown: +0 points
-    """
-    combined = f"{location} {headline} {full_text}".lower()
-    loc_only = location.lower()
 
-    # 1. Vancouver / British Columbia (Lower Mainland, Victoria, etc.)
+    Anti-False-Positive Safeguards:
+      - Evaluates strictly on `location` + `headline` (ignores `full_text` mutual connection names
+        such as 'Victoria' or 'Austin' and 'Past:' job lines).
+      - Requires 2-letter province/state codes (BC, ON, CA, WA, OR, etc.) to follow a comma or pipe
+        delimiter (e.g. 'Vancouver, BC' or 'Seattle, WA') so English words like 'on'/'or' or
+        country abbreviations like 'NL' (Netherlands) never false-match.
+    """
+    loc_only = location.lower().strip()
+    hl_only = headline.lower().strip()
+    geo_text = f"{loc_only} | {hl_only}"
+
+    # 1. Vancouver / British Columbia (Lower Mainland, Victoria, Kelowna, etc.)
     vancouver_pat = (
         r"\b(?:vancouver|greater\s+vancouver|metro\s+vancouver|burnaby|richmond|surrey|"
         r"coquitlam|delta|langley|north\s+vancouver|west\s+vancouver|victoria|kelowna|whistler|british\s+columbia)\b"
     )
-    if re.search(vancouver_pat, combined):
+    if re.search(vancouver_pat, geo_text):
         return 15, "Vancouver / BC"
-    if re.search(r"\b(?:bc|b\.c\.)\b", loc_only) or re.search(r"(?:,\s*|\|\s*|\bat\s+)(?:bc|b\.c\.)\b", combined):
+    if re.search(r"(?:,\s*|\|\s*|\bin\s+)(?:bc|b\.c\.)\b", geo_text) or loc_only in ("bc", "b.c."):
         return 15, "Vancouver / BC"
 
     # 2. Rest of Canada
@@ -746,9 +759,9 @@ def get_location_boost(location: str = "", headline: str = "", full_text: str = 
         r"\b(?:canada|ontario|quebec|alberta|manitoba|saskatchewan|nova\s+scotia|new\s+brunswick|newfoundland|"
         r"toronto|greater\s+toronto|gta|montreal|ottawa|calgary|edmonton|waterloo|kitchener|mississauga|winnipeg|halifax|quebec\s+city)\b"
     )
-    if re.search(canada_pat, combined):
+    if re.search(canada_pat, geo_text):
         return 10, "Canada"
-    if re.search(r"\b(?:on|qc|ab|mb|sk|ns|nb|nl)\b", loc_only) or re.search(r"(?:,\s*|\|\s*)(?:on|qc|ab|mb|sk|ns|nb|nl)\b", combined):
+    if re.search(r"(?:,\s*|\|\s*)(?:on|qc|ab|mb|sk|ns|nb)\b", geo_text):
         return 10, "Canada"
 
     # 3. United States
@@ -758,21 +771,21 @@ def get_location_boost(location: str = "", headline: str = "", full_text: str = 
         r"san\s+francisco|bay\s+area|silicon\s+valley|seattle|bellevue|redmond|los\s+angeles|san\s+diego|san\s+jose|"
         r"austin|nyc|chicago|boston|cambridge|denver|boulder|atlanta|miami|portland|salt\s+lake\s+city|dallas|houston|raleigh|durham)\b"
     )
-    if re.search(us_pat, combined):
+    if re.search(us_pat, geo_text):
         return 5, "United States"
-    if re.search(r"\b(?:ca|wa|ny|tx|ma|co|il|ga|fl|nc|or|ut|va|pa|oh|mi|az|mn|nj|ct|md)\b", loc_only) or re.search(r"(?:,\s*|\|\s*)(?:ca|wa|ny|tx|ma|co|il|ga|fl|nc|or|ut|va|pa|oh|mi|az|mn|nj|ct|md)\b", combined):
+    if re.search(r"(?:,\s*|\|\s*)(?:ca|wa|ny|tx|ma|co|il|ga|fl|nc|or|ut|va|pa|oh|mi|az|mn|nj|ct|md)\b", geo_text):
         return 5, "United States"
 
     # 4. Global regional labels (0 boost points, preserves strict tier boundary)
-    if re.search(r"\b(?:mexico|mexico\s+city|guadalajara|monterrey)\b", combined):
+    if re.search(r"\b(?:mexico|mexico\s+city|guadalajara|monterrey)\b", geo_text):
         return 0, "Mexico"
-    if re.search(r"\b(?:australia|new\s+zealand|sydney|melbourne|brisbane|auckland|wellington)\b", combined):
+    if re.search(r"\b(?:australia|new\s+zealand|sydney|melbourne|brisbane|auckland|wellington)\b", geo_text):
         return 0, "Australia & NZ"
-    if re.search(r"\b(?:ukraine|kyiv|kiev|lviv|odesa|kharkiv|dnipro)\b", combined):
+    if re.search(r"\b(?:ukraine|kyiv|kiev|lviv|odesa|kharkiv|dnipro)\b", geo_text):
         return 0, "Ukraine"
-    if re.search(r"\b(?:switzerland|zurich|geneva|basel|lausanne|bern)\b", combined):
+    if re.search(r"\b(?:switzerland|zurich|geneva|basel|lausanne|bern)\b", geo_text):
         return 0, "Switzerland"
-    if re.search(r"\b(?:united\s+kingdom|uk|great\s+britain|london|germany|berlin|france|paris|netherlands|amsterdam|ireland|dublin|europe)\b", combined):
+    if re.search(r"\b(?:united\s+kingdom|uk|great\s+britain|england|scotland|london|germany|berlin|munich|france|paris|netherlands|amsterdam|ireland|dublin|poland|warsaw|spain|madrid|barcelona|sweden|stockholm|europe)\b", geo_text):
         return 0, "UK / Europe"
 
     return 0, ""
@@ -819,11 +832,18 @@ def calculate_smart_score(
         return False, 0, "Excluded (OpenVPN)"
     
     # Exclude students, interns, campus ambassadors, and executive/administrative assistants
+    # Safeguard: Do NOT exclude University/Campus/Intern Recruiters or Talent/Program Managers!
+    is_recruiter_or_leader = has_any(hl_lower, [
+        "recruiter", "recruiting", "recruitment", "talent", "sourcer", "hr",
+        "people", "manager", "director", "head", "lead", "partner", "coordinator"
+    ])
     if has_any(hl_lower, [
-        "voiceover", "voice talent", "student", "intern", "campus ambassador",
+        "voiceover", "voice talent", "campus ambassador",
         "volunteer", "executive assistant", "administrative assistant"
     ]) or "ea to " in hl_lower:
         return False, 0, "Excluded (Non-relevant)"
+    if has_any(hl_lower, ["student", "intern", "internship"]) and not is_recruiter_or_leader:
+        return False, 0, "Excluded (Student/Intern)"
     
     # Exclude headlines advertising former affiliation (e.g. "Ex-Shopify", "Alum of Shopify")
     if is_former_affiliation(hl_lower, co_lower):
@@ -886,7 +906,18 @@ def calculate_smart_score(
 
     # --- 3. Build clean active_role_text for title scoring ---
     # Strictly evaluates Headline + Current line ONLY (never Past jobs or Mutual Connections)
-    active_role_text = f"{hl_lower} {current_str}"
+    # Strip "ex-founder", "former founder", "ex-ceo", "ex-cto" phrases so past startup titles
+    # in a headline don't falsely promote someone to current C-Level at target_company.
+    active_role_text = re.sub(
+        r"\b(?:ex|former|prev(?:ious|iously)?)\s*[-–—]?\s*(?:co-?founder|founder|ceo|cto|coo|cpo|vp|director)\b",
+        " ",
+        f"{hl_lower} {current_str}"
+    )
+    active_role_text = re.sub(
+        r"\b(?:office|staff|assistant|advisor)\s+(?:of|to)\s+(?:the\s+)?(?:ceo|cto|coo|cfo|founder)\b",
+        " ",
+        active_role_text
+    )
 
     base_score = 200
     tier_name = "Tier 4: Verified Employee"
@@ -895,13 +926,13 @@ def calculate_smart_score(
     # TIER 1: TALENT & RECRUITING (Smart Seniority Breakdown)
     # ==========================================================================
     if has_any(active_role_text, [
-        "chief people", "cpo", "vp people", "vp, people", "vp of people", "vp talent", "vp of talent",
-        "vp hr", "vp of hr", "vp, hr", "vp human resources",
+        "chief people", "chief human resources", "chro", "vp people", "vp, people", "vp of people",
+        "vp talent", "vp of talent", "vp hr", "vp of hr", "vp, hr", "vp human resources",
         "head of talent", "head of recruiting", "head of talent acquisition", "head of ta",
-        "head of hr", "head of people", "head of recruitment",
+        "head of hr", "head of people", "head of recruitment", "head of executive search",
         "director of talent", "director of recruiting", "director, talent", "director, recruiting",
         "director of talent acquisition", "director, head of hr", "director of hr", "director of people",
-        "global head of talent"
+        "director of executive search", "global head of talent"
     ]):
         base_score = 2000
         tier_name = "Tier 1A: Executive Talent Leader"
@@ -911,7 +942,8 @@ def calculate_smart_score(
         "manager, talent acquisition", "manager, recruiting", "recruiting leader", "recruitment leader",
         "talent leader", "talent acquisition leader", "lead recruiter", "principal recruiter",
         "staff recruiter", "talent acquisition lead", "lead technical recruiter",
-        "principal technical recruiter", "recruiting lead", "lead talent partner"
+        "principal technical recruiter", "recruiting lead", "lead talent partner",
+        "executive search lead", "lead executive recruiter"
     ]):
         base_score = 1750
         tier_name = "Tier 1B: Lead / Manager Recruiter"
@@ -920,14 +952,15 @@ def calculate_smart_score(
         "senior technical recruiter", "sr. technical recruiter", "sr technical recruiter",
         "senior recruiter", "sr. recruiter", "sr recruiter", "senior talent partner",
         "senior talent acquisition", "sr. talent acquisition", "sr talent acquisition",
-        "senior engineering recruiter", "senior r&d recruiter"
+        "senior engineering recruiter", "senior r&d recruiter", "senior executive recruiter",
+        "executive recruiter", "executive search partner"
     ]):
         base_score = 1600
         tier_name = "Tier 1C: Senior Technical Recruiter"
 
     elif has_any(active_role_text, [
         "technical recruiter", "engineering recruiter", "r&d recruiter", "recruiter",
-        "recruitment", "recruiting", "talent acquisition partner",
+        "recruitment", "recruiting", "talent acquisition partner", "executive search",
         "talent acquisition specialist", "talent acquisition", "talent partner", "recruiting partner"
     ]):
         base_score = 1400
@@ -952,6 +985,7 @@ def calculate_smart_score(
         tier_name = "Tier 2A: Founder / CEO / CTO"
 
     elif has_any(active_role_text, [
+        "svp of product", "svp, product", "svp product", "evp of product",
         "vp of product", "vp, product", "vp product", "vice president of product", "head of product",
         "director of product", "director, product", "director of product management"
     ]):
@@ -976,17 +1010,20 @@ def calculate_smart_score(
     # TIER 3: ENGINEERING MANAGEMENT, ARCHITECTS & SENIOR TECH
     # ==========================================================================
     elif has_any(active_role_text, [
-        "vp of engineering", "vp, engineering", "vp engineering", "vice president of engineering",
-        "head of engineering", "director of engineering", "director, engineering", "director of software engineering"
+        "svp of engineering", "svp, engineering", "svp engineering",
+        "evp of engineering", "evp, engineering", "vp of engineering", "vp, engineering",
+        "vp engineering", "vice president of engineering", "head of engineering",
+        "director of engineering", "director, engineering", "director of software engineering"
     ]):
         base_score = 780
         tier_name = "Tier 3A: Engineering Director / VP"
 
     elif has_any(active_role_text, [
         "senior engineering manager", "sr. engineering manager", "engineering manager",
-        "software engineering manager", "dev manager", "development manager",
-        "software development manager", "engineering lead", "tech lead manager"
-    ]) or has_word(active_role_text, "em"):
+        "eng manager", "engineering mgr", "software engineering manager", "dev manager",
+        "development manager", "software development manager", "sdm", "engineering lead",
+        "tech lead manager", "tlm"
+    ]):
         base_score = 720
         tier_name = "Tier 3B: Engineering Manager"
 
@@ -1115,45 +1152,83 @@ async def parse_cards_on_page(cdp: ResilientCDPClient) -> List[Dict[str, str]]:
     """
     Extracts candidate profile card data from the current LinkedIn search page.
     
-    Parsing Heuristics:
-    -------------------
-    1. Discovers candidate anchor tags (`a[href*='/in/']`).
+    Dual-DOM Parsing Heuristics (Supports both SDUI & Classic entity-result DOM):
+    -----------------------------------------------------------------------------
+    1. Discovers candidate anchor tags (`a[href*='/in/']`) inside `<main>`.
     2. Candidate card vs Mutual Connections:
-       - The candidate's primary card anchor contains multi-line text (Name + Degree + Headline).
-       - Mutual connection sub-links inside the card only have single-line text (e.g. 'John Doe')
-         and are strictly discarded to avoid adding random mutual friends instead of the candidate.
-    3. Noise Line Stripping:
-       - `noiseLineRe` filters out degree badges ('• 2nd'), standalone pronoun lines ('she/her'),
-         and action button labels ('Connect', 'Message', 'Follow').
-       - The first non-noise content line is the true Headline.
-       - The second non-noise content line is the true Location (e.g. 'Vancouver, BC, Canada').
+       - Mutual connection sub-links (inside `.entity-result__simple-insight` or secondary links
+         within an already-parsed card container) are strictly skipped.
+    3. Headline & Location Extraction:
+       - First checks explicit semantic selectors (`.entity-result__primary-subtitle` and
+         `.entity-result__secondary-subtitle`).
+       - Falls back to line-by-line extraction from the anchor or card container text,
+         filtering out degree badges ('• 2nd'), pronouns ('she/her'), and button labels.
     """
     js = """
     (() => {
         const results = [];
-        const seen = new Set();
-        const anchors = Array.from(document.querySelectorAll("a[href*='/in/']"));
-        const noiseLineRe = /^(?:•?\\s*(?:1st|2nd|3rd\\+?)\\b|(?:she\\/her|he\\/him|they\\/them|she\\/they|he\\/they|ze\\/zir)\\b|(?:connect|message|follow|pending|verified profile)\\b)/i;
+        const seenUrls = new Set();
+        const seenContainers = new Set();
+        const main = document.querySelector('main') || document.body;
+        const anchors = Array.from(main.querySelectorAll("a[href*='/in/']"));
+        const noiseLineRe = /^(?:•?\\s*(?:1st|2nd|3rd\\+?)\\b|(?:she\\/her|he\\/him|they\\/them|she\\/they|he\\/they|ze\\/zir)\\b|(?:connect|message|follow|pending|verified profile|view\\s+.*profile)\\b)/i;
+        const summaryLineRe = /^(?:current:|past:|education:|skills:|•|\\d+\\s+mutual\\s+connection)/i;
 
         for (const a of anchors) {
             const rawHref = a.href.split('?')[0];
             if (!rawHref.includes('/in/') || rawHref.endsWith('/in/') || rawHref.includes('unavailable')) continue;
-            
-            // Only the primary candidate link on a card has multi-line text (Name + Degree + Headline);
-            // mutual connection links only have a single-line name.
+            if (seenUrls.has(rawHref)) continue;
+
+            // Ignore mutual connection links inside insight footers
+            if (a.closest('.entity-result__simple-insight, .reusable-search-simple-insight')) continue;
+
+            const container = a.closest('[role="listitem"], [data-view-name="search-entity-result-universal-template"], li.reusable-search__result-container, .entity-result__item, li') || a.parentElement;
+            if (container && seenContainers.has(container)) continue;
+
             const anchorText = (a.innerText || '').trim();
-            if (!anchorText.includes('\\n') || seen.has(rawHref)) continue;
-            seen.add(rawHref);
+            if (!anchorText) continue;
 
-            const container = a.closest('[role="listitem"], li') || a.parentElement;
+            // If anchor is single-line, verify it's not a mutual connection sentence ("John Doe and 3 other mutual connections")
+            if (!anchorText.includes('\\n') && /mutual\\s+connection|other\\s+connection/i.test(anchorText)) continue;
+
+            seenUrls.add(rawHref);
+            if (container) seenContainers.add(container);
+
             const fullText = container ? container.innerText.trim() : anchorText;
-            const lines = anchorText.split('\\n').map(l => l.trim()).filter(Boolean);
-            let name = lines[0] ? lines[0].replace(/\\s*•\\s*.*$/, '').replace(/\\s*\\((?:she|he|they)\\/.*\\)$/i, '').trim() : '';
+            const anchorLines = anchorText.split('\\n').map(l => l.trim()).filter(Boolean);
+            let name = anchorLines[0]
+                ? anchorLines[0]
+                    .replace(/^View\\s+/i, '')
+                    .replace(/['’]s\\s+profile$/i, '')
+                    .replace(/\\s*•\\s*.*$/, '')
+                    .replace(/\\s*\\((?:she|he|they)\\/.*\\)$/i, '')
+                    .trim()
+                : '';
 
-            // Filter out degree badges, standalone pronoun lines, and button text to find true headline & location
-            const contentLines = lines.slice(1).filter(l => !noiseLineRe.test(l));
-            let headline = contentLines[0] || '';
-            let location = contentLines[1] || '';
+            // 1. Try explicit semantic DOM selectors first (Classic LinkedIn search DOM)
+            const primarySub = container ? container.querySelector('.entity-result__primary-subtitle') : null;
+            const secondarySub = container ? container.querySelector('.entity-result__secondary-subtitle') : null;
+
+            let headline = primarySub ? (primarySub.innerText || '').trim() : '';
+            let location = secondarySub ? (secondarySub.innerText || '').trim() : '';
+
+            // 2. Fallback to multi-line anchor or container lines (New LinkedIn SDUI DOM)
+            if (!headline || !location) {
+                const sourceLines = anchorLines.length >= 3
+                    ? anchorLines.slice(1)
+                    : (container ? container.innerText.split('\\n').map(l => l.trim()).filter(Boolean) : []);
+
+                const contentLines = sourceLines.filter(l => {
+                    if (!l || noiseLineRe.test(l) || summaryLineRe.test(l)) return false;
+                    if (name && l.toLowerCase().startsWith(name.toLowerCase())) return false;
+                    return true;
+                });
+
+                if (!headline) headline = contentLines[0] || '';
+                if (!location) location = contentLines[1] || '';
+            }
+
+            if (!name) continue;
 
             results.push({
                 url: rawHref,
@@ -1173,8 +1248,8 @@ async def parse_cards_on_page(cdp: ResilientCDPClient) -> List[Dict[str, str]]:
 # MULTI-SHARD DEFINITIONS (Bypassing LinkedIn's 1,000-Profile Search Ceiling)
 # ==============================================================================
 # LinkedIn caps standard search queries at 100 pages * 10 results = 1,000 profiles.
-# Slicing the company pool across 8 mutually exclusive or prioritized shards expands
-# the potential extractable pool up to 8,000 employees while focusing on Canada/US first.
+# Slicing the company pool across 9 targeted regional & fallback shards expands
+# the potential extractable pool up to 9,000 employees while focusing on Canada/US first.
 # ==============================================================================
 SCAN_SHARDS: List[Dict[str, Any]] = [
     {
@@ -1217,6 +1292,11 @@ SCAN_SHARDS: List[Dict[str, Any]] = [
         "name": "Australia & New Zealand",
         "geo": ["101452733", "105490917"],  # 101452733 = Australia, 105490917 = New Zealand
         "network": None         # Single search captures all
+    },
+    {
+        "name": "Global / All Locations (Rest of World Fallback)",
+        "geo": None,            # Captures remaining hubs (Singapore, Japan, Israel, Brazil, etc.)
+        "network": None         # O(1) deduplication skips anyone already found in Shards 1-8
     }
 ]
 
@@ -1247,7 +1327,7 @@ async def scan_all_employees_to_cache(
     force_rescan: bool = False
 ) -> List[Dict[str, Any]]:
     """
-    Scans ALL employees for the given company across 8 targeted geographic and connection-degree shards:
+    Scans ALL employees for the given company across 9 targeted geographic and connection-degree shards:
       1. Canada (2nd Degree)
       2. Canada (3rd+ Degree)
       3. United States (2nd Degree)
@@ -1256,7 +1336,8 @@ async def scan_all_employees_to_cache(
       6. Europe, UK, Switzerland & Ukraine (3rd+ Degree)
       7. Mexico
       8. Australia & New Zealand
-    Bypasses LinkedIn's 1,000-profile search ceiling (potential pool of up to 8,000 profiles),
+      9. Global / All Locations (Rest of World Fallback)
+    Bypasses LinkedIn's 1,000-profile search ceiling (potential pool of up to 9,000 profiles),
     deduplicates profiles in O(1) memory, supports shard & page-level checkpoint resume from /tmp/,
     and sorts locally by seniority + tier-safe location booster before saving to ~/.linkedscript/<company>_employees.txt.
     """
@@ -1272,7 +1353,7 @@ async def scan_all_employees_to_cache(
 
     log(f"\n=======================================================")
     log(f"Stage 2: MULTI-SHARD FULL SCAN of All Employees at [{company_name}]")
-    log(f"Mode: 8 Geo & Connection-Degree Shards (Bypasses 1,000-profile ceiling)")
+    log(f"Mode: {len(SCAN_SHARDS)} Geo & Connection-Degree Shards (Bypasses 1,000-profile ceiling)")
     log(f"Temporary workspace: {raw_tmp_path}")
     log(f"Final persistent destination: {final_cache_path}")
     log(f"=======================================================\n")
@@ -1312,9 +1393,13 @@ async def scan_all_employees_to_cache(
     has_facet = bool(company_facet)
 
     interrupted = False
+    halt_all_shards = False
 
     try:
         for shard_idx in range(start_shard_idx, len(SCAN_SHARDS)):
+            if halt_all_shards:
+                break
+
             shard = SCAN_SHARDS[shard_idx]
             shard_name = shard["name"]
             current_start_page = start_page if shard_idx == start_shard_idx else 1
@@ -1355,9 +1440,12 @@ async def scan_all_employees_to_cache(
                 curr_url = page_state.get("url", "")
                 has_next = page_state.get("hasNext", False)
 
-                # Check for LinkedIn Commercial Use Limit or Security Checkpoint
+                # CRITICAL SAFEGUARD: If LinkedIn triggers a Commercial Use Limit or Security Checkpoint,
+                # halt ALL remaining shards immediately (not just the current shard) to protect the account.
                 if "commercial use limit" in body_text or "/checkpoint/" in curr_url:
-                    log(f"{RED}[!] ALERT: LinkedIn search limit or checkpoint detected! Saving collected profiles immediately...{RESET}")
+                    log(f"{RED}[!] ALERT: LinkedIn search limit or security checkpoint detected! Halting all shards and saving collected profiles...{RESET}")
+                    halt_all_shards = True
+                    interrupted = True
                     break
 
                 if "no results found" in body_text or "try removing filters" in body_text:
@@ -1406,9 +1494,10 @@ async def scan_all_employees_to_cache(
 
                 log(f"    Page {page}/100: +{new_on_page} employees dumped (Shard total: {shard_added} | Total pool: {len(all_scanned_map)})")
 
-                # Flush raw checkpoint to /tmp/ on every page
+                # Atomically flush raw checkpoint to /tmp/ on every page
                 try:
-                    with open(raw_tmp_path, "w", encoding="utf-8") as f:
+                    tmp_ckpt = raw_tmp_path + ".tmp"
+                    with open(tmp_ckpt, "w", encoding="utf-8") as f:
                         json.dump({
                             "company": company_name,
                             "company_facet": company_facet,
@@ -1416,6 +1505,7 @@ async def scan_all_employees_to_cache(
                             "last_page": page,
                             "candidates": list(all_scanned_map.values())
                         }, f, indent=2)
+                    os.replace(tmp_ckpt, raw_tmp_path)
                 except Exception:
                     pass
 
@@ -1439,7 +1529,8 @@ async def scan_all_employees_to_cache(
                 else:
                     await asyncio.sleep(random.uniform(1.0, 2.0))
 
-            log(f"[{GREEN}✓{RESET}] Shard {shard_idx + 1}/{len(SCAN_SHARDS)} [{shard_name}] completed: +{shard_added} unique employees added.\n")
+            if not halt_all_shards:
+                log(f"[{GREEN}✓{RESET}] Shard {shard_idx + 1}/{len(SCAN_SHARDS)} [{shard_name}] completed: +{shard_added} unique employees added.\n")
 
     except (KeyboardInterrupt, asyncio.CancelledError):
         interrupted = True
@@ -1518,7 +1609,8 @@ async def verify_in_sent_list(cdp: ResilientCDPClient, name: str, vanity: str) -
     Navigates to LinkedIn's Sent Invitations dashboard and confirms delivery.
     Verification Strategy:
       1. Primary Check: Matches the recipient's unique vanity slug in `<a href*="/in/{vanity}">` (100% exact).
-      2. Secondary Fallback: Matches both cleaned first and last name in the rendered dashboard text.
+      2. Secondary Fallback: Matches both cleaned first and last name with word boundaries (`\\b`)
+         within the SAME individual invitation card/anchor (preventing cross-card false positives).
     Polls up to 4 times with short sleeps to allow React DOM hydration.
     """
     log(f"[*] Navigating to Sent Invitations to verify delivery for {name} (vanity: {vanity})...")
@@ -1528,31 +1620,43 @@ async def verify_in_sent_list(cdp: ResilientCDPClient, name: str, vanity: str) -
     vanity_lower = vanity.lower()
     snippet = ""
 
+    first_re = re.compile(r"\b" + re.escape(first_name) + r"\b", re.IGNORECASE) if first_name else None
+    last_re = re.compile(r"\b" + re.escape(last_name) + r"\b", re.IGNORECASE) if last_name else None
+
     for attempt in range(4):
         check = await cdp.eval("""
         (() => {
             const main = document.querySelector('main') || document.body;
             const text = main ? main.innerText : '';
-            const hrefs = Array.from(document.querySelectorAll('a[href*="/in/"]')).map(a => a.href.toLowerCase());
-            return { text, hrefs };
+            const anchors = Array.from(main.querySelectorAll('a[href*="/in/"]'));
+            const hrefs = anchors.map(a => a.href.toLowerCase());
+            const cards = Array.from(main.querySelectorAll('[role="listitem"], li, .invitation-card')).map(c => c.innerText || '');
+            const anchorTexts = anchors.map(a => a.innerText || '');
+            return { text, hrefs, cards: cards.concat(anchorTexts) };
         })()
         """) or {}
 
         sent_text = check.get("text", "")
-        sent_text_lower = sent_text.lower()
         hrefs = check.get("hrefs", [])
+        card_texts = check.get("cards", [])
         snippet = sent_text.replace('\n', ' ')[:240]
 
         # 1. Exact vanity slug match in Sent Invitations profile links
-        if vanity_lower and any(f"/in/{vanity_lower}" in h for h in hrefs):
+        if vanity_lower and any(
+            f"/in/{vanity_lower}" == h.split("?")[0].rstrip("/")[-len(f"/in/{vanity_lower}"):]
+            or f"/in/{vanity_lower}/" in h
+            for h in hrefs
+        ):
             return True, snippet
 
-        # 2. Both first and last name present (or single name if mononym)
-        if first_name and last_name:
-            if first_name in sent_text_lower and last_name in sent_text_lower:
-                return True, snippet
-        elif first_name and first_name in sent_text_lower:
-            return True, snippet
+        # 2. Both first and last name present with word boundaries inside the SAME card/anchor
+        for ct in card_texts:
+            if first_re and last_re:
+                if first_re.search(ct) and last_re.search(ct):
+                    return True, snippet
+            elif first_re and len(first_name) >= 3:
+                if first_re.search(ct):
+                    return True, snippet
 
         await asyncio.sleep(1.8)
 
@@ -1590,21 +1694,35 @@ async def check_email_or_limit_modal(cdp: ResilientCDPClient, name: str) -> Opti
     return None
 
 
-async def click_send_without_note_modal(cdp: ResilientCDPClient) -> str:
+async def click_send_without_note_modal(cdp: ResilientCDPClient, fast_fail_if_no_modal: bool = False) -> str:
     """
-    Polls up to 5.5s for the LinkedIn invitation modal and handles:
-      1. Direct 'Send without a note' / 'Send now' button.
-      2. Two-step 'How do you know [Name]?' prompt: selects 'Other', clicks Continue, then clicks Send.
+    Polls for the LinkedIn invitation modal and handles:
+      1. Immediate detection of email requirement or weekly invitation limit inside the modal.
+      2. Direct 'Send without a note' / 'Send now' button.
+      3. Two-step 'How do you know [Name]?' prompt: selects 'Other', clicks Continue, then clicks Send.
+      4. Fast-fail on `/preload/custom-invite/` if no dialog rendered so profile fallback runs immediately.
     """
-    for _ in range(5):
+    max_polls = 2 if fast_fail_if_no_modal else 5
+    for poll_idx in range(max_polls):
         res = await cdp.eval("""
         (() => {
+            const body = document.body ? document.body.innerText.toLowerCase() : '';
+            if (body.includes('weekly invitation limit') || body.includes('reached the weekly limit')) {
+                return 'weekly_limit';
+            }
+            const emailInput = document.querySelector('input[type="email"], input#email, input[name="email"]');
+            if (!!emailInput || body.includes('please enter their email') || body.includes('verify this member knows you') || body.includes('enter an email')) {
+                const closeBtn = document.querySelector('button[aria-label="Dismiss"], button[aria-label="Close"], .artdeco-modal__dismiss');
+                if (closeBtn) closeBtn.click();
+                return 'requires_email';
+            }
+
             // 1. Check for 'Send without a note' / 'Send now'
             const btns = Array.from(document.querySelectorAll('button, a'));
             const sendNoNote = btns.find(b => {
                 const t = (b.innerText || '').trim().toLowerCase();
                 const aria = (b.getAttribute('aria-label') || '').trim().toLowerCase();
-                return t === 'send without a note' || t === 'send now' || aria === 'send without a note' || aria === 'send now';
+                return (t === 'send without a note' || t === 'send now' || aria === 'send without a note' || aria === 'send now') && !b.disabled;
             });
             if (sendNoNote) {
                 sendNoNote.click();
@@ -1639,23 +1757,26 @@ async def click_send_without_note_modal(cdp: ResilientCDPClient) -> str:
                     dialogSend.click();
                     return 'clicked_send';
                 }
+                return 'dialog_present_waiting';
             }
-            return 'not_found';
+            return 'no_dialog';
         })()
         """)
-        if res in ["clicked_send_without_note", "clicked_send"]:
+        if res in ["clicked_send_without_note", "clicked_send", "requires_email", "weekly_limit"]:
             return res
         if res == "answered_how_do_you_know":
             await asyncio.sleep(1.2)
             continue
-        await asyncio.sleep(1.1)
+        if fast_fail_if_no_modal and res == "no_dialog" and poll_idx >= 1:
+            return "not_found"
+        await asyncio.sleep(1.0)
     return "not_found"
 
 
 async def send_invite_to_candidate(cdp: ResilientCDPClient, candidate: Dict[str, Any]) -> str:
     """
     Executes the multi-tier connection sequence for a candidate:
-      1. Preload custom-invite URL: fastest, direct modal path.
+      1. Preload custom-invite URL: fastest, direct modal path (with fast-fail if no modal renders).
       2. If direct modal not shown, loads profile top-card (`main section:first-of-type`).
       3. Discovers Connect button on top-card or inside '... More' dropdown.
       4. Bypasses 'How do you know' dialog and clicks 'Send without a note'.
@@ -1670,15 +1791,19 @@ async def send_invite_to_candidate(cdp: ResilientCDPClient, candidate: Dict[str,
     invite_url = f"https://www.linkedin.com/preload/custom-invite/?vanityName={vanity}"
 
     log(f"Visiting invite URL: {BOLD}{name}{RESET} ({company}) -> {invite_url}")
-    await cdp.navigate(invite_url, wait_sec=3.0)
+    await cdp.navigate(invite_url, wait_sec=2.5)
 
     # 1. Check limit or email gate on custom-invite URL
     gate = await check_email_or_limit_modal(cdp, name)
     if gate:
         return gate
 
-    # 2. Try clicking "Send without a note" on custom-invite page FIRST
-    click_res = await click_send_without_note_modal(cdp)
+    # 2. Try clicking "Send without a note" on custom-invite page FIRST (fast-fails if no modal rendered)
+    click_res = await click_send_without_note_modal(cdp, fast_fail_if_no_modal=True)
+    if click_res in ["requires_email", "weekly_limit"]:
+        if click_res == "requires_email":
+            log(f"[*] {YELLOW}SKIPPED:{RESET} {name} requires entering an email address.")
+        return click_res
 
     # 3. Fallback: Visit profile page and use strictly scoped Top-Card buttons (never sidebar!)
     if click_res == "not_found":
@@ -1777,11 +1902,15 @@ async def send_invite_to_candidate(cdp: ResilientCDPClient, candidate: Dict[str,
                 profile_action = "no_connect_option"
 
         if profile_action == "clicked_top_connect":
-            await asyncio.sleep(2.0)
+            await asyncio.sleep(1.8)
             gate = await check_email_or_limit_modal(cdp, name)
             if gate:
                 return gate
-            click_res = await click_send_without_note_modal(cdp)
+            click_res = await click_send_without_note_modal(cdp, fast_fail_if_no_modal=False)
+            if click_res in ["requires_email", "weekly_limit"]:
+                if click_res == "requires_email":
+                    log(f"[*] {YELLOW}SKIPPED:{RESET} {name} requires entering an email address.")
+                return click_res
         elif profile_action in ["no_connect_option", "no_top_card"]:
             log(f"[*] {YELLOW}SKIPPED:{RESET} {name} has a Follow-only / restricted profile (no Connect option available).")
             return "no_connect_option"
@@ -1937,121 +2066,6 @@ async def connect_top_candidates_from_cache(cdp: ResilientCDPClient, company_nam
 
     if sent_count < count:
         log(f"\n{YELLOW}[NOTICE]{RESET} Processed all candidates in cache. Total sent: {sent_count}/{count}.")
-    cache_path = get_cache_filepath(company_name)
-    candidates = load_cached_employees(company_name)
-
-    if not candidates:
-        log(f"{RED}[ERROR] No candidates found in cache file: {cache_path}{RESET}")
-        sys.exit(1)
-
-    # Sync any known global connected/skipped URLs into the cache before starting
-    known_statuses = load_known_statuses(company_name)
-
-    log(f"\n=======================================================")
-    log(f"Stage 3: Connecting to Top {count} Candidates from Cache")
-    log(f"Cache File: {cache_path}")
-    log(f"Goal: Send exactly {count} NEW invitations (updates 4th column in cache)")
-    log(f"Cadence: 1 minute + 1-2m randomized timeout (ms precision)")
-    log(f"=======================================================")
-
-    sent_count = 0
-    candidate_idx = 0
-
-    while sent_count < count and candidate_idx < len(candidates):
-        c = candidates[candidate_idx]
-        candidate_idx += 1
-
-        u = normalize_profile_url(c["url"])
-        u_key = u.lower()
-        name = c.get("name", "Unknown")
-        status = c.get("status", "PENDING").upper()
-
-        if status == "PENDING" and u_key in known_statuses:
-            status = known_statuses[u_key]
-            update_candidate_status_in_cache(company_name, u, status)
-
-        # Skip non-pending without advancing counter
-        if status != "PENDING":
-            log(f"[*] Skipping {name}: status is '{status}' in cache. (Progress: {sent_count}/{count})")
-            continue
-
-        # Check search badge for 1st degree
-        headline_meta = c.get("headline", "").lower()
-        if "• 1st" in headline_meta or "1st degree" in headline_meta:
-            log(f"[*] Skipping {name}: 1st-degree connection already in your contacts. (Progress: {sent_count}/{count})")
-            update_candidate_status_in_cache(company_name, u, "ALREADY_CONTACT")
-            continue
-
-        log(f"\n-------------------------------------------------------")
-        log(f"Candidate #{candidate_idx} (Target {sent_count + 1}/{count}): {BOLD}{name}{RESET} @ {company_name}")
-        log(f"Headline: {c.get('headline', '')[:75]}")
-        log(f"-------------------------------------------------------")
-
-        try:
-            result = await send_invite_to_candidate(cdp, c)
-        except Exception as e:
-            log(f"[-] Error processing {name}: {e}")
-            result = "exception"
-
-        if result == "weekly_limit":
-            log(f"{RED}[ABORT]{RESET} Halting immediately due to LinkedIn weekly invitation limit.")
-            break
-
-        if result == "verification_failed":
-            log(f"\n{RED}[CRITICAL ERROR]{RESET} Connection invite for {name} was clicked but could not be verified in Sent Invitations.")
-            log(f"Aborting connection sequence as requested by safety safeguard.")
-            sys.exit(1)
-
-        if result == "exception":
-            log(f"\n{RED}[CRITICAL ERROR]{RESET} Unhandled exception while processing {name}. Aborting.")
-            sys.exit(1)
-
-        if result == "requires_email":
-            log(f"[*] {name} requires private email. Marking 'SKIPPED_EMAIL' in cache without advancing counter (Progress: {sent_count}/{count}).")
-            update_candidate_status_in_cache(company_name, u, "SKIPPED_EMAIL")
-            await asyncio.sleep(2.0)
-            continue
-
-        if result == "no_connect_option":
-            log(f"[*] {name} has no connect option (Follow-only). Marking 'SKIPPED_NO_CONNECT' in cache without advancing counter (Progress: {sent_count}/{count}).")
-            update_candidate_status_in_cache(company_name, u, "SKIPPED_NO_CONNECT")
-            await asyncio.sleep(2.0)
-            continue
-
-        if result == "already_connected":
-            log(f"[*] {name} is already in contacts/pending. Marking 'ALREADY_CONTACT' in cache without advancing counter (Progress: {sent_count}/{count}).")
-            update_candidate_status_in_cache(company_name, u, "ALREADY_CONTACT")
-            await asyncio.sleep(2.0)
-            continue
-
-        if result == "connected":
-            update_candidate_status_in_cache(company_name, u, "CONNECTED")
-            sent_count += 1
-            log(f"[+] {GREEN}SUCCESS:{RESET} Marked '{name}' as CONNECTED in {cache_path}")
-            log(f"[+] Total sent in this session: {sent_count}/{count}")
-
-            if sent_count >= count:
-                log(f"\n[DONE] Successfully achieved target goal of {count} sent connections!")
-                break
-
-            # 1 minute + 1 to 2 minute random timeout with millisecond precision
-            random_jitter = random.uniform(60.0, 120.0)
-            total_wait = round(60.0 + random_jitter, 3)
-
-            mins = int(total_wait // 60)
-            secs = total_wait % 60
-            log(f"[*] {YELLOW}Anti-Bot Cadence:{RESET} Sleeping for {BOLD}{total_wait:.3f}s{RESET} (~{mins}m {secs:.1f}s)...")
-
-            start_time = time.time()
-            while True:
-                remaining = total_wait - (time.time() - start_time)
-                if remaining <= 0:
-                    break
-                log(f"    ... {remaining:.1f}s remaining before next invite")
-                await asyncio.sleep(min(30.0, remaining))
-
-    if sent_count < count:
-        log(f"\n{YELLOW}[NOTICE]{RESET} Processed all candidates in cache. Total sent: {sent_count}/{count}.")
 
 
 # ==============================================================================
@@ -2059,12 +2073,12 @@ async def connect_top_candidates_from_cache(cdp: ResilientCDPClient, company_nam
 # ==============================================================================
 # Coordinates the end-to-end execution flow:
 #   1. Resolves CLI flags and positional arguments.
-#   2. Handles standalone `--resort` mode locally without browser instantiation.
+#   2. Handles standalone `--resort` and `--status` modes locally without browser instantiation.
 #   3. Initializes Brave in clean, isolated single-window mode.
 #   4. Verifies active LinkedIn authentication.
 #   5. Evaluates cache status: skips scan on cache hit unless `--rescan` is requested.
-#   6. Runs 8-shard multi-region scan if cache is missing or rescan requested.
-#   7. Executes double-verified connection loop from cached candidate file.
+#   6. Runs 9-shard multi-region scan if cache is missing or rescan requested.
+#   7. Executes double-verified connection loop (unless `--scan-only` is passed).
 # ==============================================================================
 
 def resort_cache_file(company_name: str):
@@ -2072,8 +2086,9 @@ def resort_cache_file(company_name: str):
     STANDALONE OFFLINE RE-SORT TOOL:
     Reads an existing ~/.linkedscript/<company>_employees.txt cache file,
     re-scores every candidate with the latest seniority regexes and tier-safe location booster,
+    purges any false-positive / invalid entries (unless already CONNECTED),
     re-sorts the list in memory (Tier 1A -> Tier 4, with Canada > US > Global within tier),
-    and overwrites the file in place.
+    and atomically overwrites the file in place.
     Requires ZERO network calls and does NOT launch Brave. Runs in ~50ms.
     """
     cache_path = get_cache_filepath(company_name)
@@ -2083,28 +2098,96 @@ def resort_cache_file(company_name: str):
         sys.exit(1)
 
     print(f"[*] Re-sorting {len(candidates)} cached employees for [{company_name}] using tier-safe location booster...")
+    valid_candidates = []
+    removed_count = 0
+
     for c in candidates:
-        hl_parts = [p.strip() for p in c.get("headline", "").split("|")]
-        raw_hl = hl_parts[0] if hl_parts else c.get("headline", "")
-        raw_loc = hl_parts[1] if len(hl_parts) > 1 else ""
-        full_text = c.get("headline", "")
+        full_hl = c.get("headline", "")
+        hl_parts = [p.strip() for p in full_hl.split("|") if p.strip()]
+        # Extract trailing location segment if pipe-delimited, while preserving the full headline
+        # so multi-pipe titles (e.g. "Shopify | Product Manager | User Research | Toronto, Canada")
+        # never lose their role keywords after the first pipe!
+        raw_loc = hl_parts[-1] if len(hl_parts) > 1 else ""
         is_valid, score, tier_name = calculate_smart_score(
             c.get("name", ""),
-            raw_hl,
-            full_text,
+            full_hl,
+            full_hl,
             company_name,
             enforced_company_facet=True,
             location=raw_loc
         )
+        if not is_valid or score <= 0:
+            if c.get("status", "PENDING").upper() == "CONNECTED":
+                score = 100
+                tier_name = "Tier 4: Verified Employee (Historical)"
+            else:
+                removed_count += 1
+                continue
+
         c["score"] = score
         c["tier"] = tier_name
+        valid_candidates.append(c)
 
-    candidates.sort(key=lambda x: x["score"], reverse=True)
-    save_employees_to_txt(cache_path, candidates)
-    print(f"[{GREEN}OK{RESET}] Re-sorted file saved to {cache_path}\n")
+    valid_candidates.sort(key=lambda x: x["score"], reverse=True)
+    save_employees_to_txt(cache_path, valid_candidates)
+    if removed_count > 0:
+        print(f"[*] Filtered out {removed_count} non-matching/excluded profile(s) during re-sort.")
+    print(f"[{GREEN}OK{RESET}] Re-sorted {len(valid_candidates)} employees and saved to {cache_path}\n")
     print("Top 15 candidates after location-prioritized re-sort:")
-    for i, c in enumerate(candidates[:15], 1):
+    for i, c in enumerate(valid_candidates[:15], 1):
         print(f"  {i}. [{c.get('tier', 'Unknown')} | Score {c.get('score', 0)} | {c.get('status', 'PENDING')}] {c.get('name')} — {c.get('headline', '')[:65]}")
+
+
+def show_cache_status(company_name: str):
+    """
+    STANDALONE OFFLINE CACHE ANALYTICS TOOL (`--status` / `--stats`):
+    Displays a breakdown of the cached candidate pool by Status, Seniority Tier, and Geography
+    without launching Brave or making any network calls.
+    """
+    cache_path = get_cache_filepath(company_name)
+    candidates = load_cached_employees(company_name)
+    if not candidates:
+        print(f"[{RED}ERROR{RESET}] No cache file found for [{company_name}]: {cache_path}")
+        sys.exit(1)
+
+    status_counts: Dict[str, int] = {}
+    tier_counts: Dict[str, int] = {}
+    geo_counts: Dict[str, int] = {}
+
+    for c in candidates:
+        st = c.get("status", "PENDING").upper()
+        status_counts[st] = status_counts.get(st, 0) + 1
+
+        full_hl = c.get("headline", "")
+        hl_parts = [p.strip() for p in full_hl.split("|") if p.strip()]
+        raw_loc = hl_parts[-1] if len(hl_parts) > 1 else ""
+        _, _, tier_name = calculate_smart_score(
+            c.get("name", ""), full_hl, full_hl, company_name, enforced_company_facet=True, location=raw_loc
+        )
+        base_tier = tier_name.split(" (")[0]
+        tier_counts[base_tier] = tier_counts.get(base_tier, 0) + 1
+
+        _, loc_label = get_location_boost(raw_loc, full_hl, full_hl)
+        geo_key = loc_label if loc_label else "Other / Unspecified"
+        geo_counts[geo_key] = geo_counts.get(geo_key, 0) + 1
+
+    print(f"\n{BOLD}{BLUE}======================================================{RESET}")
+    print(f"{BOLD}{BLUE}  Cache Status & Analytics: {company_name} ({len(candidates)} total){RESET}")
+    print(f"{BOLD}{BLUE}======================================================{RESET}")
+    print(f"File: {CYAN}{cache_path}{RESET}\n")
+
+    print(f"{BOLD}1. Connection Status Breakdown:{RESET}")
+    for st, cnt in sorted(status_counts.items(), key=lambda x: x[1], reverse=True):
+        print(f"   • {st:20s}: {BOLD}{cnt}{RESET}")
+
+    print(f"\n{BOLD}2. Geographic Priority Breakdown:{RESET}")
+    for geo, cnt in sorted(geo_counts.items(), key=lambda x: x[1], reverse=True):
+        print(f"   • {geo:20s}: {BOLD}{cnt}{RESET}")
+
+    print(f"\n{BOLD}3. Seniority Tier Breakdown:{RESET}")
+    for tr, cnt in sorted(tier_counts.items()):
+        print(f"   • {tr:38s}: {BOLD}{cnt}{RESET}")
+    print()
 
 
 def parse_args():
@@ -2112,12 +2195,16 @@ def parse_args():
     Flexible CLI parser supporting both positional and flagged syntax:
       - Positional: python3 linkedin-connector.py "Shopify" 5
       - Flagged:    python3 linkedin-connector.py --company "Shopify" --count 5
-      - Modifiers:  --rescan (forces fresh 8-shard scrape), --resort (fast local re-sort)
+      - Modifiers:  --rescan (forces fresh 9-shard scrape), --resort (fast local re-sort),
+                    --scan-only (scans and builds cache without connecting),
+                    --status / --stats (prints offline cache breakdown)
     """
     company = None
     count = 10
     force_rescan = False
     do_resort = False
+    scan_only = False
+    show_status = False
 
     args = sys.argv[1:]
     i = 0
@@ -2137,6 +2224,12 @@ def parse_args():
         elif arg in ["--resort", "--sort"]:
             do_resort = True
             i += 1
+        elif arg in ["--scan-only", "--scan"]:
+            scan_only = True
+            i += 1
+        elif arg in ["--status", "--stats", "--info"]:
+            show_status = True
+            i += 1
         else:
             positional.append(arg)
             i += 1
@@ -2152,32 +2245,36 @@ def parse_args():
     if not company:
         print(f"\n{BOLD}{RED}[ERROR] Missing company name argument.{RESET}")
         print(f"\n{BOLD}Usage:{RESET}")
-        print("  python3 linkedin-connector.py <company_name> <number_of_connections> [--rescan] [--resort]")
+        print("  python3 linkedin-connector.py <company_name> [number_of_connections] [--rescan] [--scan-only] [--resort] [--status]")
         print("  python3 linkedin-connector.py --company <company_name> --count <number_of_connections>")
         print(f"\n{BOLD}Examples:{RESET}")
         print('  python3 linkedin-connector.py "Shopify" 5')
         print('  python3 linkedin-connector.py "Shopify" --resort')
-        print('  python3 linkedin-connector.py "Mozilla" 10 --rescan\n')
+        print('  python3 linkedin-connector.py "Shopify" --status')
+        print('  python3 linkedin-connector.py "Mozilla" --scan-only --rescan\n')
         sys.exit(1)
 
-    return company, count, force_rescan, do_resort
+    return company, count, force_rescan, do_resort, scan_only, show_status
 
 
 async def main_unified():
     """Main asynchronous execution flow coordinating browser setup, scan, and connection."""
-    company_name, connection_count, force_rescan, do_resort = parse_args()
+    company_name, connection_count, force_rescan, do_resort, scan_only, show_status = parse_args()
     cache_path = get_cache_filepath(company_name)
 
-    # Standalone offline re-sort mode: exits immediately after re-sorting local cache
+    # Standalone offline modes: exit immediately without launching Brave
     if do_resort:
         resort_cache_file(company_name)
+        return
+    if show_status:
+        show_cache_status(company_name)
         return
 
     print(f"\n{BOLD}{BLUE}======================================================{RESET}")
     print(f"{BOLD}{BLUE}       LinkedIn Automation AI - Unified Engine         {RESET}")
     print(f"{BOLD}{BLUE}======================================================{RESET}")
     print(f"• Target Company: {BOLD}{company_name}{RESET}")
-    print(f"• Connections to send: {BOLD}{connection_count}{RESET}")
+    print(f"• Mode: {BOLD}{'Scan Only (Build Cache)' if scan_only else f'Scan & Connect ({connection_count} invites)'}{RESET}")
     print(f"• Persistent Cache File: {CYAN}{cache_path}{RESET}")
     print(f"• Cadence: 1 minute + 1-2m randomized timeout (ms precision)")
     print(f"• Strict Safeguard: Single Window / Single Tab")
@@ -2199,7 +2296,7 @@ async def main_unified():
         # Step 2: Check if cached employees list exists or if full scan is required
         has_cache = os.path.exists(cache_path) and len(load_cached_employees(company_name)) > 0
 
-        if has_cache and not force_rescan:
+        if has_cache and not force_rescan and not scan_only:
             existing = load_cached_employees(company_name)
             pending_count = sum(1 for c in existing if c.get("status") == "PENDING")
             connected_count = sum(1 for c in existing if c.get("status") == "CONNECTED")
@@ -2208,13 +2305,17 @@ async def main_unified():
             log(f"[*] Skipping scan. Proceeding directly to connection loop from cache.")
             log(f"    (To force a new full scan, pass the --rescan flag: python3 linkedin-connector.py '{company_name}' {connection_count} --rescan)\n")
         else:
-            if force_rescan and has_cache:
-                log(f"[*] Flag --rescan provided. Re-scanning all employees for {company_name} (preserving historical statuses)...")
+            if (force_rescan or scan_only) and has_cache:
+                log(f"[*] Re-scanning all employees for {company_name} (preserving historical statuses)...")
             else:
                 log(f"[*] No existing cache found for {company_name}. Starting FULL company scan...")
 
-            # Executes 8-shard geographic & degree search pipeline
+            # Executes 9-shard geographic & degree search pipeline
             await scan_all_employees_to_cache(cdp, company_name, force_rescan=force_rescan)
+
+        if scan_only:
+            log(f"[{GREEN}DONE{RESET}] --scan-only completed. Cache saved to: {cache_path}")
+            return
 
         # Step 3: Double-Verified Auto-Connector (reads & updates ~/.linkedscript/)
         await connect_top_candidates_from_cache(cdp, company_name, connection_count)
