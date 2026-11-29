@@ -685,6 +685,18 @@ def get_location_boost(location: str = "", headline: str = "", full_text: str = 
     if re.search(r"\b(?:ca|wa|ny|tx|ma|co|il|ga|fl|nc|or|ut|va|pa|oh|mi|az|mn|nj|ct|md)\b", loc_only) or re.search(r"(?:,\s*|\|\s*)(?:ca|wa|ny|tx|ma|co|il|ga|fl|nc|or|ut|va|pa|oh|mi|az|mn|nj|ct|md)\b", combined):
         return 5, "United States"
 
+    # 4. Global regional labels (0 boost points, preserves strict tier boundary)
+    if re.search(r"\b(?:mexico|mexico\s+city|guadalajara|monterrey)\b", combined):
+        return 0, "Mexico"
+    if re.search(r"\b(?:australia|new\s+zealand|sydney|melbourne|brisbane|auckland|wellington)\b", combined):
+        return 0, "Australia & NZ"
+    if re.search(r"\b(?:ukraine|kyiv|kiev|lviv|odesa|kharkiv|dnipro)\b", combined):
+        return 0, "Ukraine"
+    if re.search(r"\b(?:switzerland|zurich|geneva|basel|lausanne|bern)\b", combined):
+        return 0, "Switzerland"
+    if re.search(r"\b(?:united\s+kingdom|uk|great\s+britain|london|germany|berlin|france|paris|netherlands|amsterdam|ireland|dublin|europe)\b", combined):
+        return 0, "UK / Europe"
+
     return 0, ""
 
 
@@ -1034,16 +1046,88 @@ async def parse_cards_on_page(cdp: ResilientCDPClient) -> List[Dict[str, str]]:
     return await cdp.eval(js) or []
 
 
+SCAN_SHARDS: List[Dict[str, Any]] = [
+    {
+        "name": "Canada (2nd Degree)",
+        "geo": ["101174742"],
+        "network": ["S"]
+    },
+    {
+        "name": "Canada (3rd+ Degree)",
+        "geo": ["101174742"],
+        "network": ["O"]
+    },
+    {
+        "name": "United States (2nd Degree)",
+        "geo": ["103644278"],
+        "network": ["S"]
+    },
+    {
+        "name": "United States (3rd+ Degree)",
+        "geo": ["103644278"],
+        "network": ["O"]
+    },
+    {
+        "name": "Europe, UK, Switzerland & Ukraine (2nd Degree)",
+        "geo": ["100506914", "102257491", "106693272", "102264497"],
+        "network": ["S"]
+    },
+    {
+        "name": "Europe, UK, Switzerland & Ukraine (3rd+ Degree)",
+        "geo": ["100506914", "102257491", "106693272", "102264497"],
+        "network": ["O"]
+    },
+    {
+        "name": "Mexico",
+        "geo": ["103323778"],
+        "network": None
+    },
+    {
+        "name": "Australia & New Zealand",
+        "geo": ["101452733", "105490917"],
+        "network": None
+    }
+]
+
+
+def build_shard_url(company_facet: Optional[str], company_name: str, shard: Dict[str, Any], page: int = 1) -> str:
+    """Builds a compact faceted LinkedIn search URL for a given shard and page number."""
+    params = {}
+    if company_facet:
+        params["currentCompany"] = company_facet
+    else:
+        params["keywords"] = company_name
+
+    if shard.get("geo"):
+        params["geoUrn"] = json.dumps(shard["geo"], separators=(',', ':'))
+    if shard.get("network"):
+        params["network"] = json.dumps(shard["network"], separators=(',', ':'))
+
+    params["origin"] = "FACETED_SEARCH" if company_facet else "GLOBAL_SEARCH_HEADER"
+    if page > 1:
+        params["page"] = str(page)
+
+    return f"https://www.linkedin.com/search/results/people/?{urllib.parse.urlencode(params)}"
+
+
 async def scan_all_employees_to_cache(
     cdp: ResilientCDPClient,
     company_name: str,
     force_rescan: bool = False
 ) -> List[Dict[str, Any]]:
     """
-    Scans ALL employees for the given company using a single classic company filter search
-    (NO role keywords on LinkedIn search - avoids LinkedIn's AI search and dumps the full company list),
-    supports page-level checkpoint resume from /tmp/<slug>_employees_raw.json,
-    and on completion (or Ctrl+C interrupt) sorts locally by title and saves to ~/.linkedscript/<company>_employees.txt.
+    Scans ALL employees for the given company across 8 targeted geographic and connection-degree shards:
+      1. Canada (2nd Degree)
+      2. Canada (3rd+ Degree)
+      3. United States (2nd Degree)
+      4. United States (3rd+ Degree)
+      5. Europe, UK, Switzerland & Ukraine (2nd Degree)
+      6. Europe, UK, Switzerland & Ukraine (3rd+ Degree)
+      7. Mexico
+      8. Australia & New Zealand
+    Bypasses LinkedIn's 1,000-profile search ceiling (potential pool of up to 8,000 profiles),
+    deduplicates profiles in O(1) memory, supports shard & page-level checkpoint resume from /tmp/,
+    and sorts locally by seniority + tier-safe location booster before saving to ~/.linkedscript/<company>_employees.txt.
     """
     slug = get_company_slug(company_name)
     raw_tmp_path = f"/tmp/{slug}_employees_raw.json"
@@ -1056,13 +1140,14 @@ async def scan_all_employees_to_cache(
         log(f"[*] Loaded {len(known_statuses)} historical profile status record(s) to preserve across scan.")
 
     log(f"\n=======================================================")
-    log(f"Stage 2: FULL SCAN of All Employees at [{company_name}]")
-    log(f"Mode: Single Classic Company Filter (No Role Keywords) -> Local Smart Sort")
+    log(f"Stage 2: MULTI-SHARD FULL SCAN of All Employees at [{company_name}]")
+    log(f"Mode: 8 Geo & Connection-Degree Shards (Bypasses 1,000-profile ceiling)")
     log(f"Temporary workspace: {raw_tmp_path}")
     log(f"Final persistent destination: {final_cache_path}")
     log(f"=======================================================\n")
 
     all_scanned_map: Dict[str, Dict[str, Any]] = {}
+    start_shard_idx = 0
     start_page = 1
     company_facet = None
 
@@ -1077,144 +1162,153 @@ async def scan_all_employees_to_cache(
                     if u_key in known_statuses:
                         c["status"] = known_statuses[u_key]
                     all_scanned_map[u_key] = c
+                start_shard_idx = int(ckpt.get("last_shard_idx", 0))
                 start_page = int(ckpt.get("last_page", 0)) + 1
                 company_facet = ckpt.get("company_facet")
-                if all_scanned_map and start_page <= 100:
-                    log(f"[{GREEN}RESUME{RESET}] Resuming interrupted scan from Page {start_page}/100 ({len(all_scanned_map)} employees already in /tmp/)...")
+                if start_page > 100:
+                    start_shard_idx += 1
+                    start_page = 1
+                if all_scanned_map and start_shard_idx < len(SCAN_SHARDS):
+                    shard_name = SCAN_SHARDS[start_shard_idx]["name"]
+                    log(f"[{GREEN}RESUME{RESET}] Resuming interrupted scan from Shard {start_shard_idx + 1}/{len(SCAN_SHARDS)} [{shard_name}] Page {start_page} ({len(all_scanned_map)} employees in /tmp/)...")
         except Exception:
             all_scanned_map = {}
+            start_shard_idx = 0
             start_page = 1
 
     if not company_facet:
         company_facet = await resolve_company_facet(cdp, company_name)
     has_facet = bool(company_facet)
 
-    if has_facet:
-        facet_param = urllib.parse.quote(company_facet)
-        base_search_url = f"https://www.linkedin.com/search/results/people/?currentCompany={facet_param}&origin=COMPANY_PAGE_CANNED_SEARCH"
-        log(f"[*] Using classic company employee list: {base_search_url}")
-    else:
-        enc_co = urllib.parse.quote(company_name)
-        base_search_url = f"https://www.linkedin.com/search/results/people/?keywords={enc_co}&origin=CLUSTER_EXPANSION"
-        log(f"[*] Using cluster expansion company search: {base_search_url}")
-
-    consecutive_empty_pages = 0
     interrupted = False
 
     try:
-        # LinkedIn classic search supports up to 100 pages (10 results per page = up to 1,000 employees)
-        for page in range(start_page, 101):
-            search_url = base_search_url if page == 1 else f"{base_search_url}&page={page}"
+        for shard_idx in range(start_shard_idx, len(SCAN_SHARDS)):
+            shard = SCAN_SHARDS[shard_idx]
+            shard_name = shard["name"]
+            current_start_page = start_page if shard_idx == start_shard_idx else 1
+            consecutive_empty_pages = 0
+            shard_added = 0
 
-            await cdp.navigate(search_url, wait_sec=random.uniform(3.2, 4.6))
+            log(f"\n[*] ---------------------------------------------------")
+            log(f"[*] Starting Shard {shard_idx + 1}/{len(SCAN_SHARDS)}: [{BOLD}{shard_name}{RESET}]")
+            log(f"[*] ---------------------------------------------------")
 
-            # Smooth human scroll to bottom so all 10 cards and the Next pagination button render
-            scroll_steps = random.randint(3, 4)
-            for _ in range(scroll_steps):
-                scroll_px = random.randint(500, 750)
-                await cdp.eval(f"window.scrollBy(0, {scroll_px});")
-                await asyncio.sleep(random.uniform(0.25, 0.45))
+            for page in range(current_start_page, 101):
+                page_url = build_shard_url(company_facet, company_name, shard, page)
+                await cdp.navigate(page_url, wait_sec=random.uniform(3.2, 4.6))
 
-            page_state = await cdp.eval("""
-            (() => {
-                const body = document.body ? document.body.innerText.toLowerCase() : '';
-                const url = window.location.href.toLowerCase();
-                const nextBtn = Array.from(document.querySelectorAll('button')).find(
-                    b => (b.innerText || '').trim() === 'Next' || (b.getAttribute('aria-label') || '') === 'Next'
-                );
-                return {
-                    body,
-                    url,
-                    hasNext: !!(nextBtn && !nextBtn.disabled)
-                };
-            })()
-            """) or {}
+                # Smooth human scroll to bottom so all 10 cards and the Next pagination button render
+                scroll_steps = random.randint(3, 4)
+                for _ in range(scroll_steps):
+                    scroll_px = random.randint(500, 750)
+                    await cdp.eval(f"window.scrollBy(0, {scroll_px});")
+                    await asyncio.sleep(random.uniform(0.25, 0.45))
 
-            body_text = page_state.get("body", "")
-            curr_url = page_state.get("url", "")
-            has_next = page_state.get("hasNext", False)
+                page_state = await cdp.eval("""
+                (() => {
+                    const body = document.body ? document.body.innerText.toLowerCase() : '';
+                    const url = window.location.href.toLowerCase();
+                    const nextBtn = Array.from(document.querySelectorAll('button')).find(
+                        b => (b.innerText || '').trim() === 'Next' || (b.getAttribute('aria-label') || '') === 'Next'
+                    );
+                    return {
+                        body,
+                        url,
+                        hasNext: !!(nextBtn && !nextBtn.disabled)
+                    };
+                })()
+                """) or {}
 
-            # Check for LinkedIn Commercial Use Limit or Security Checkpoint
-            if "commercial use limit" in body_text or "/checkpoint/" in curr_url:
-                log(f"{RED}[!] ALERT: LinkedIn search limit or checkpoint detected! Saving collected profiles immediately...{RESET}")
-                break
+                body_text = page_state.get("body", "")
+                curr_url = page_state.get("url", "")
+                has_next = page_state.get("hasNext", False)
 
-            if "no results found" in body_text or "try removing filters" in body_text:
-                log(f"    Page {page}: No further results.")
-                break
-
-            cards = await parse_cards_on_page(cdp)
-            new_on_page = 0
-
-            for card in cards:
-                norm_u = normalize_profile_url(card["url"])
-                u_key = norm_u.lower()
-                if u_key in all_scanned_map:
-                    continue
-
-                is_valid, score, tier_name = calculate_smart_score(
-                    card.get("name", ""),
-                    card.get("headline", ""),
-                    card.get("full", ""),
-                    company_name,
-                    enforced_company_facet=has_facet,
-                    location=card.get("location", "")
-                )
-
-                if not is_valid or score <= 0:
-                    continue
-
-                full_meta = (card.get("full", "") + " " + card.get("headline", "")).lower()
-                if u_key in known_statuses:
-                    initial_status = known_statuses[u_key]
-                elif "• 1st" in full_meta or "1st degree" in full_meta:
-                    initial_status = "ALREADY_CONTACT"
-                else:
-                    initial_status = "PENDING"
-
-                card["url"] = norm_u
-                card["target_company"] = company_name
-                card["score"] = score
-                card["tier"] = tier_name
-                card["status"] = initial_status
-                card["location"] = card.get("location", "")
-
-                all_scanned_map[u_key] = card
-                new_on_page += 1
-
-            log(f"    Page {page}/100: +{new_on_page} employees dumped (Total in /tmp/: {len(all_scanned_map)})")
-
-            # Flush raw checkpoint to /tmp/ on every page
-            try:
-                with open(raw_tmp_path, "w", encoding="utf-8") as f:
-                    json.dump({
-                        "company": company_name,
-                        "company_facet": company_facet,
-                        "last_page": page,
-                        "candidates": list(all_scanned_map.values())
-                    }, f, indent=2)
-            except Exception:
-                pass
-
-            if not cards or new_on_page == 0:
-                consecutive_empty_pages += 1
-                if consecutive_empty_pages >= 2:
-                    log(f"    [>] No more new profiles found after page {page}. Ending scan.")
+                # Check for LinkedIn Commercial Use Limit or Security Checkpoint
+                if "commercial use limit" in body_text or "/checkpoint/" in curr_url:
+                    log(f"{RED}[!] ALERT: LinkedIn search limit or checkpoint detected! Saving collected profiles immediately...{RESET}")
                     break
-            else:
-                consecutive_empty_pages = 0
 
-            if not has_next:
-                log(f"    [>] Reached last page of search results (page {page}).")
-                break
+                if "no results found" in body_text or "try removing filters" in body_text:
+                    log(f"    Page {page}: No further results in this shard.")
+                    break
 
-            # Anti-bot breather every 15 search pages
-            if page % 15 == 0:
-                breather = round(random.uniform(10.0, 15.0), 1)
-                log(f"    [*] Anti-bot search breather: pausing {breather}s after {page} pages...")
-                await asyncio.sleep(breather)
-            else:
-                await asyncio.sleep(random.uniform(1.0, 2.0))
+                cards = await parse_cards_on_page(cdp)
+                new_on_page = 0
+
+                for card in cards:
+                    norm_u = normalize_profile_url(card["url"])
+                    u_key = norm_u.lower()
+                    if u_key in all_scanned_map:
+                        continue
+
+                    is_valid, score, tier_name = calculate_smart_score(
+                        card.get("name", ""),
+                        card.get("headline", ""),
+                        card.get("full", ""),
+                        company_name,
+                        enforced_company_facet=has_facet,
+                        location=card.get("location", "")
+                    )
+
+                    if not is_valid or score <= 0:
+                        continue
+
+                    full_meta = (card.get("full", "") + " " + card.get("headline", "")).lower()
+                    if u_key in known_statuses:
+                        initial_status = known_statuses[u_key]
+                    elif "• 1st" in full_meta or "1st degree" in full_meta:
+                        initial_status = "ALREADY_CONTACT"
+                    else:
+                        initial_status = "PENDING"
+
+                    card["url"] = norm_u
+                    card["target_company"] = company_name
+                    card["score"] = score
+                    card["tier"] = tier_name
+                    card["status"] = initial_status
+                    card["location"] = card.get("location", "")
+
+                    all_scanned_map[u_key] = card
+                    new_on_page += 1
+                    shard_added += 1
+
+                log(f"    Page {page}/100: +{new_on_page} employees dumped (Shard total: {shard_added} | Total pool: {len(all_scanned_map)})")
+
+                # Flush raw checkpoint to /tmp/ on every page
+                try:
+                    with open(raw_tmp_path, "w", encoding="utf-8") as f:
+                        json.dump({
+                            "company": company_name,
+                            "company_facet": company_facet,
+                            "last_shard_idx": shard_idx,
+                            "last_page": page,
+                            "candidates": list(all_scanned_map.values())
+                        }, f, indent=2)
+                except Exception:
+                    pass
+
+                if not cards or new_on_page == 0:
+                    consecutive_empty_pages += 1
+                    if consecutive_empty_pages >= 2:
+                        log(f"    [>] No more new profiles after page {page}. Ending shard [{shard_name}].")
+                        break
+                else:
+                    consecutive_empty_pages = 0
+
+                if not has_next:
+                    log(f"    [>] Reached last page of shard [{shard_name}] (page {page}).")
+                    break
+
+                # Anti-bot breather every 15 search pages
+                if page % 15 == 0:
+                    breather = round(random.uniform(10.0, 15.0), 1)
+                    log(f"    [*] Anti-bot search breather: pausing {breather}s after {page} pages...")
+                    await asyncio.sleep(breather)
+                else:
+                    await asyncio.sleep(random.uniform(1.0, 2.0))
+
+            log(f"[{GREEN}✓{RESET}] Shard {shard_idx + 1}/{len(SCAN_SHARDS)} [{shard_name}] completed: +{shard_added} unique employees added.\n")
 
     except (KeyboardInterrupt, asyncio.CancelledError):
         interrupted = True

@@ -43,9 +43,19 @@ python3 linkedin-connector.py "Shopify" --resort
 * **Strict Single-Window / Single-Tab Safeguard:** Automatically prunes extra tabs or popups before and after every navigation.
 * **Login Detection:** If you aren't logged into LinkedIn yet, it leaves the Brave window open on the login screen and asks you to log in and re-run the script.
 
-### Stage 2: Classic Company Employee Scan & Local Smart Seniority Sort
-* **Zero Role Keywords in LinkedIn Search:** Visits `https://www.linkedin.com/company/<company>/` to resolve the official `currentCompany` filter (`origin=COMPANY_PAGE_CANNED_SEARCH`), avoiding LinkedIn's AI semantic search and keeping the classic filter UI.
-* **Page-Level Checkpoint & Resume:** Walks through the company's employee pages (`page=1..100` until the `Next` button ends), checkpointing every page to `/tmp/<company>_employees_raw.json`. Pressing `Ctrl+C` mid-scan immediately sorts and saves all employees collected so far.
+### Stage 2: 8-Shard Geographic & Connection-Degree Full Scan
+* **Bypasses LinkedIn's 1,000-Profile Limit:** Instead of a single query that caps at 100 pages, the engine iterates through 8 focused geographic and connection-degree shards (potential pool of up to 8,000 employees per company):
+  1. 🇨🇦 **Canada (2nd Degree):** High-acceptance local connections
+  2. 🇨🇦 **Canada (3rd+ Degree):** Full sweep of remaining Canadian employees
+  3. 🇺🇸 **United States (2nd Degree):** High-value mutual connections in US
+  4. 🇺🇸 **United States (3rd+ Degree):** Full sweep of US employees
+  5. 🇪🇺 **Europe, UK, Switzerland & Ukraine (2nd Degree):** European hub mutual connections
+  6. 🇪🇺 **Europe, UK, Switzerland & Ukraine (3rd+ Degree):** Full European sweep
+  7. 🇲🇽 **Mexico:** Single search capturing all Mexico employees
+  8. 🇦🇺 🇳🇿 **Australia & New Zealand:** Single search capturing all ANZ employees
+* **Instant In-Memory Deduplication:** Uses canonical URL hashing to ensure any profile seen across multiple shards is only recorded once.
+* **Shard & Page-Level Checkpointing:** Automatically saves state to `/tmp/<company>_employees_raw.json` after every page. If interrupted via `Ctrl+C`, it saves all employees gathered so far, and resumes seamlessly on the next run.
+
 ### Local Smart Seniority Ranking & Tier-Safe Location Priority
 * Filters out past employees, external agencies, and non-relevant roles, then scores active employees by role seniority and geographic priority.
 * **Tier-Safe Location Booster:** Within each seniority tier, candidates are prioritized by location:
