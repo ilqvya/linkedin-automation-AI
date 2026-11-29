@@ -394,6 +394,18 @@ async def check_and_verify_login(cdp: ResilientCDPClient) -> bool:
 # SECTION 2: COMPANY EMPLOYEE SCANNER & RANKER
 # ==============================================================================
 
+def has_word(text: str, word: str) -> bool:
+    """Checks if exact word or phrase exists with word boundaries."""
+    return bool(re.search(r'\b' + re.escape(word) + r'\b', text, re.IGNORECASE))
+
+
+def has_any(text: str, words: List[str]) -> bool:
+    for w in words:
+        if has_word(text, w):
+            return True
+    return False
+
+
 def calculate_candidate_score(name: str, headline: str, full_text: str, target_company: str) -> Tuple[bool, int, str]:
     """
     Ranks candidates strictly by priority:
@@ -424,40 +436,40 @@ def calculate_candidate_score(name: str, headline: str, full_text: str, target_c
     if not is_at_company and co_lower not in combined:
         return False, 0, "Excluded (Not currently at company)"
 
-    # Tier 1: Recruiters & HR
-    if any(k in combined for k in ["chief people", "cpo", "vp people", "vp, people", "vp talent", "head of talent", "head of recruiting", "director of talent", "director of recruiting"]):
+    # Tier 1: Recruiters & HR (Top Priority)
+    if has_any(combined, ["chief people", "cpo", "vp people", "vp, people", "vp talent", "head of talent", "head of recruiting", "director of talent", "director of recruiting"]):
         return True, 1300, "HR/Recruiting Executive"
-    if any(k in combined for k in ["lead recruiter", "principal recruiter", "lead talent", "principal talent"]):
+    if has_any(combined, ["lead recruiter", "principal recruiter", "lead talent", "principal talent"]):
         return True, 1200, "Lead Recruiter"
-    if any(k in combined for k in ["senior technical recruiter", "sr. technical recruiter", "sr technical recruiter", "senior recruiter", "sr. recruiter", "sr recruiter", "senior talent"]):
+    if has_any(combined, ["senior technical recruiter", "sr. technical recruiter", "sr technical recruiter", "senior recruiter", "sr. recruiter", "sr recruiter", "senior talent"]):
         return True, 1100, "Senior Recruiter"
-    if any(k in combined for k in ["technical recruiter", "recruiter", "talent acquisition", "talent partner", "talent specialist"]):
+    if has_any(combined, ["technical recruiter", "recruiter", "talent acquisition", "talent partner", "talent specialist"]):
         return True, 1050, "Technical Recruiter"
-    if any(k in combined for k in ["talent sourcer", "sourcer", "people operations", "people partner", "hr business partner", "hrbp", "human resources"]):
+    if has_any(combined, ["talent sourcer", "sourcer", "people operations", "people partner", "hr business partner", "hrbp", "human resources"]) or has_word(combined, "hr"):
         return True, 1000, "Sourcer / HR"
 
-    # Tier 2: Executive & Product
-    if any(k in combined for k in ["chief executive", "ceo", "chief technology", "cto", "co-founder", "founder"]):
+    # Tier 2: Executive & Product (Second Priority)
+    if has_any(combined, ["chief executive", "ceo", "chief technology", "cto", "co-founder", "founder"]):
         return True, 990, "CEO / CTO / Founder"
-    if any(k in combined for k in ["vp of product", "vp product", "head of product", "director of product", "director, product"]):
+    if has_any(combined, ["vp of product", "vp product", "head of product", "director of product", "director, product"]):
         return True, 920, "Product Executive"
-    if any(k in combined for k in ["principal product manager", "lead product manager", "group product manager"]):
+    if has_any(combined, ["principal product manager", "lead product manager", "group product manager"]):
         return True, 870, "Lead / Principal PM"
-    if any(k in combined for k in ["senior product manager", "sr. product manager", "sr product manager", "product manager", "technical product manager"]):
+    if has_any(combined, ["senior product manager", "sr. product manager", "sr product manager", "product manager", "technical product manager"]) or has_word(combined, "pm"):
         return True, 820, "Product Manager"
 
-    # Tier 3: Engineering Management & Senior ICs
-    if any(k in combined for k in ["vp of engineering", "vp, engineering", "vp engineering", "head of engineering", "director of engineering", "director, engineering"]):
+    # Tier 3: Engineering Management & Senior ICs (Third Priority)
+    if has_any(combined, ["vp of engineering", "vp, engineering", "vp engineering", "head of engineering", "director of engineering", "director, engineering"]):
         return True, 780, "Engineering Director / VP"
-    if any(k in combined for k in ["engineering manager", "software engineering manager", "dev manager", "development manager", "engineering lead"]):
+    if has_any(combined, ["engineering manager", "software engineering manager", "dev manager", "development manager", "engineering lead"]) or has_word(combined, "em"):
         return True, 740, "Engineering Manager"
-    if any(k in combined for k in ["chief architect", "principal architect", "software architect", "solutions architect", "enterprise architect"]):
+    if has_any(combined, ["chief architect", "principal architect", "software architect", "solutions architect", "enterprise architect", "architect"]):
         return True, 700, "Architect"
-    if any(k in combined for k in ["distinguished engineer", "fellow", "staff engineer", "staff software engineer", "principal engineer", "principal software engineer"]):
+    if has_any(combined, ["distinguished engineer", "fellow", "staff engineer", "staff software engineer", "principal engineer", "principal software engineer"]):
         return True, 660, "Staff / Principal Engineer"
-    if any(k in combined for k in ["senior software engineer", "sr. software engineer", "senior developer", "sr. developer", "senior engineer", "sr engineer", "lead developer", "lead engineer"]):
+    if has_any(combined, ["senior software engineer", "sr. software engineer", "senior developer", "sr. developer", "senior engineer", "sr engineer", "lead developer", "lead engineer"]):
         return True, 610, "Senior Engineer"
-    if any(k in combined for k in ["software engineer", "developer", "backend engineer", "frontend engineer", "full stack"]):
+    if has_any(combined, ["software engineer", "developer", "backend engineer", "frontend engineer", "full stack"]):
         return True, 520, "Software Engineer"
 
     # Tier 4: Other verified employees
@@ -508,11 +520,27 @@ async def scan_and_rank_company(cdp: ResilientCDPClient, company_name: str, min_
     log(f"Stage 2: Scanning & Ranking Employees at [{company_name}]")
     log(f"=======================================================")
 
+    # Discrete high-yield search queries supported by LinkedIn search parser
     queries = [
-        ("Tier 1: Recruiters & HR", f'"{company_name}" (recruiter OR "talent acquisition" OR "technical recruiter" OR "head of talent" OR "people partner" OR sourcer OR HR)'),
-        ("Tier 2: Leadership & Product", f'"{company_name}" (CEO OR CTO OR founder OR "VP" OR "product manager" OR "director of product" OR "head of product")'),
-        ("Tier 3: Engineering & Tech", f'"{company_name}" ("engineering manager" OR "director of engineering" OR architect OR "staff engineer" OR "senior software engineer" OR "senior developer")'),
-        ("Tier 4: General Employees", f'"{company_name}"')
+        # Tier 1: Recruiters & HR (Top Priority)
+        ("Tier 1: Recruiters", f'{company_name} recruiter'),
+        ("Tier 1: Talent Acquisition", f'{company_name} "talent acquisition"'),
+        ("Tier 1: Technical Recruiters", f'{company_name} "technical recruiter"'),
+        ("Tier 1: Talent Leaders", f'{company_name} "head of talent"'),
+        
+        # Tier 2: Product & Executives
+        ("Tier 2: Product Managers", f'{company_name} "product manager"'),
+        ("Tier 2: Product Directors", f'{company_name} "director of product"'),
+        ("Tier 2: Executives", f'{company_name} CEO OR CTO OR founder'),
+
+        # Tier 3: Engineering Leadership & Senior Tech
+        ("Tier 3: Engineering Managers", f'{company_name} "engineering manager"'),
+        ("Tier 3: Engineering Directors", f'{company_name} "director of engineering"'),
+        ("Tier 3: Architects", f'{company_name} architect'),
+        ("Tier 3: Senior Devs", f'{company_name} "senior software engineer"'),
+        
+        # Tier 4: General Employees
+        ("Tier 4: General Employees", f'{company_name}')
     ]
 
     candidates_pool = []
