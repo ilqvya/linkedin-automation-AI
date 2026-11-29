@@ -27,15 +27,16 @@ python3 1_browser/launch.py
 ```
 
 ### What `launch.py` Does Automatically:
-1. **Checks Browser Installation**: Confirms Brave Browser is installed at `/Applications/Brave Browser.app`.
-2. **Checks Port 9222**: If already open, attaches to it; otherwise spawns Brave with:
+1. **Checks Browser Installation**: Confirms Brave Browser is installed at `/Applications/Brave Browser.app`. If missing, prints the exact command: `brew install --cask brave-browser`.
+2. **Checks Port 9222 & Session**: If already open, attaches to it; otherwise spawns Brave with:
    - `--remote-debugging-port=9222`
    - `--user-data-dir=$HOME/.linkedin-automation-brave-profile`
    - `--no-first-run --no-default-browser-check`
-3. **CDP Handshake**: Tests `http://127.0.0.1:9222/json/version` until ready.
+3. **CDP Handshake**: Tests `http://127.0.0.1:9222/json/version` until responsive.
 4. **Login Verification**:
    - Opens LinkedIn (`https://www.linkedin.com/feed/`).
-   - If not logged in, asks you in the terminal to sign in manually, and waits until you're in.
+   - If **not logged in**: displays clear instructions to log into LinkedIn in the opened Brave window, keeps the window open, and instructs you to re-run `python3 1_browser/launch.py`.
+   - If **logged in**: proceeds immediately to the readiness checklist.
 5. **Readiness Checklist**:
    - [x] Feed / Home page access
    - [x] User Profile identity access

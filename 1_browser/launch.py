@@ -31,6 +31,7 @@ GREEN = "\033[92m"
 YELLOW = "\033[93m"
 RED = "\033[91m"
 BLUE = "\033[94m"
+CYAN = "\033[96m"
 BOLD = "\033[1m"
 RESET = "\033[0m"
 
@@ -47,9 +48,12 @@ def check_brave_installed() -> bool:
         print(f"[{GREEN}OK{RESET}] Brave Browser found at {BRAVE_APP_PATH}")
         return True
     
-    print(f"[{RED}FAIL{RESET}] Brave Browser is not installed at {BRAVE_APP_PATH}")
-    print(f"\n{YELLOW}To install Brave Browser, run:{RESET}")
-    print("  brew install --cask brave-browser\n")
+    print(f"\n{BOLD}{RED}[FAIL] Brave Browser is not installed on your system.{RESET}")
+    print(f"Brave binary was not found at: {BRAVE_APP_PATH}\n")
+    print(f"{BOLD}To install Brave Browser, run the following command in terminal:{RESET}")
+    print(f"  {CYAN}brew install --cask brave-browser{RESET}\n")
+    print("Or download and install it manually from:")
+    print("  https://brave.com/download/\n")
     return False
 
 
@@ -74,8 +78,10 @@ def launch_brave():
     print(f"[*] Starting Brave with isolated profile ({PROFILE_DIR})...")
     os.makedirs(PROFILE_DIR, exist_ok=True)
 
+    # Use macOS `open -n -a` to detach the GUI app completely from the terminal process
     cmd = [
-        BRAVE_APP_PATH,
+        "open", "-n", "-a", "/Applications/Brave Browser.app",
+        "--args",
         f"--remote-debugging-port={CDP_PORT}",
         f"--user-data-dir={PROFILE_DIR}",
         "--no-first-run",
@@ -87,7 +93,8 @@ def launch_brave():
         cmd,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
-        close_fds=True
+        close_fds=True,
+        start_new_session=True
     )
 
     print(f"[*] Waiting for browser remote debugging on port {CDP_PORT}...")
@@ -136,6 +143,20 @@ def get_or_create_linkedin_tab() -> Optional[Dict[str, Any]]:
         return None
 
 
+def is_ws_alive(ws) -> bool:
+    """Checks if a websocket connection is active across all websockets library versions."""
+    if ws is None:
+        return False
+    try:
+        if hasattr(ws, "state"):
+            return getattr(ws.state, "name", "") == "OPEN"
+        if hasattr(ws, "closed"):
+            return not ws.closed
+        return getattr(ws, "close_code", None) is None
+    except Exception:
+        return False
+
+
 class ResilientCDPClient:
     """CDP Client that automatically reconnects if tabs redirect or refresh."""
     def __init__(self):
@@ -144,7 +165,7 @@ class ResilientCDPClient:
         self.ws_url = None
 
     async def ensure_connected(self):
-        if self.ws and not self.ws.closed:
+        if is_ws_alive(self.ws):
             return
 
         # Fetch active tab
@@ -162,8 +183,12 @@ class ResilientCDPClient:
         raise RuntimeError("Could not establish WebSocket connection to browser tab.")
 
     async def close(self):
-        if self.ws and not self.ws.closed:
-            await self.ws.close()
+        if self.ws:
+            try:
+                await self.ws.close()
+            except Exception:
+                pass
+            self.ws = None
 
     async def call(self, method: str, params: Optional[dict] = None) -> dict:
         for attempt in range(3):
@@ -214,40 +239,44 @@ async def verify_linkedin_session(cdp: ResilientCDPClient):
         print("[*] Navigating to LinkedIn feed...")
         await cdp.navigate("https://www.linkedin.com/feed/")
 
-    # Loop until user is logged in
-    prompt_shown = False
-    while True:
+    # Check authentication status
+    login_check_script = """
+        (() => {
+            const url = window.location.href;
+            const hasGlobalNav = !!document.querySelector('.global-nav') || !!document.querySelector('#global-nav');
+            const hasFeed = url.includes('/feed');
+            const isLoginPage = url.includes('/login') || url.includes('/checkpoint') || !!document.querySelector('form.login__form');
+            
+            return {
+                url: url,
+                isLoggedIn: hasGlobalNav || (hasFeed && !isLoginPage),
+                isLoginPage: isLoginPage
+            };
+        })()
+    """
+
+    status = None
+    for _ in range(3):
         try:
-            status = await cdp.eval("""
-                (() => {
-                    const url = window.location.href;
-                    const hasGlobalNav = !!document.querySelector('.global-nav') || !!document.querySelector('#global-nav');
-                    const hasFeed = url.includes('/feed');
-                    const isLoginPage = url.includes('/login') || url.includes('/checkpoint') || !!document.querySelector('form.login__form');
-                    
-                    return {
-                        url: url,
-                        isLoggedIn: hasGlobalNav || (hasFeed && !isLoginPage),
-                        isLoginPage: isLoginPage
-                    };
-                })()
-            """)
+            status = await cdp.eval(login_check_script)
+            if status and status.get("isLoggedIn"):
+                break
         except Exception:
-            status = None
+            pass
+        await asyncio.sleep(1.5)
 
-        if status and status.get("isLoggedIn"):
-            print(f"\n[{GREEN}OK{RESET}] User is logged in to LinkedIn!")
-            break
+    if not status or not status.get("isLoggedIn"):
+        print(f"\n{BOLD}{YELLOW}[!] LinkedIn is NOT currently logged in.{RESET}")
+        print(f"Current page: {status.get('url') if status else 'login page'}\n")
+        print(f"{BOLD}👉 ACTION REQUIRED:{RESET}")
+        print("   1. Switch to the Brave browser window that just opened.")
+        print("   2. Log in to your LinkedIn account.")
+        print("   3. Once you are logged in, run this script again:")
+        print(f"      {CYAN}python3 1_browser/launch.py{RESET}\n")
+        print(f"{GREEN}[INFO]{RESET} The Brave browser window will remain open so you can log in without interruption.\n")
+        return False
 
-        if not prompt_shown:
-            print(f"[{YELLOW}WAIT{RESET}] LinkedIn login required.")
-            print(f"\n{BOLD}👉 Action Required:{RESET} Please log in to your LinkedIn account in the opened Brave window.")
-            print("   Waiting for login completion (checking every 5 seconds)...")
-            prompt_shown = True
-        else:
-            print(f"   ... waiting for login (current URL: {status.get('url') if status else 'navigating'})")
-
-        await asyncio.sleep(5)
+    print(f"[{GREEN}OK{RESET}] LinkedIn session authenticated!")
 
     # Readiness Checklist
     print(f"\n{BOLD}Running Readiness Checklist for Module 2 & 3:{RESET}")
@@ -304,13 +333,14 @@ async def verify_linkedin_session(cdp: ResilientCDPClient):
     print(f"• CDP Port: {CDP_PORT}")
     print("• You can leave this Brave window open in the background.")
     print("• You can continue using your normal Google Chrome with zero conflicts.\n")
+    return True
 
 
-async def main_async():
+async def main_async() -> bool:
     cdp = ResilientCDPClient()
     try:
         await cdp.ensure_connected()
-        await verify_linkedin_session(cdp)
+        return await verify_linkedin_session(cdp)
     finally:
         await cdp.close()
 
@@ -321,7 +351,9 @@ def main():
         sys.exit(1)
 
     launch_brave()
-    asyncio.run(main_async())
+    is_ready = asyncio.run(main_async())
+    if not is_ready:
+        sys.exit(0)
 
 
 if __name__ == "__main__":
