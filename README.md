@@ -54,8 +54,8 @@ python3 linkedin-connector.py "Shopify" --status
 * **Strict Single-Window / Single-Tab Safeguard:** Automatically prunes extra tabs or popups before and after every navigation.
 * **Login Detection:** If you aren't logged into LinkedIn yet, it leaves the Brave window open on the login screen and asks you to log in and re-run the script.
 
-### Stage 2: 9-Shard Geographic & Connection-Degree Full Scan
-* **Bypasses LinkedIn's 1,000-Profile Limit:** Instead of a single query that caps at 100 pages, the engine iterates through 9 focused geographic and connection-degree shards (potential pool of up to 9,000 employees per company):
+### Stage 2: 8-Shard Geographic & Connection-Degree Full Scan
+* **Bypasses LinkedIn's 1,000-Profile Limit:** Instead of a single query that caps at 100 pages, the engine iterates through 8 focused geographic and connection-degree shards (potential pool of up to 8,000 employees per company):
   1. 🇨🇦 **Canada (2nd Degree):** High-acceptance local connections
   2. 🇨🇦 **Canada (3rd+ Degree):** Full sweep of remaining Canadian employees
   3. 🇺🇸 **United States (2nd Degree):** High-value mutual connections in US
@@ -64,17 +64,16 @@ python3 linkedin-connector.py "Shopify" --status
   6. 🇪🇺 **Europe, UK, Switzerland & Ukraine (3rd+ Degree):** Full European sweep
   7. 🇲🇽 **Mexico:** Single search capturing all Mexico employees
   8. 🇦🇺 🇳🇿 **Australia & New Zealand:** Single search capturing all ANZ employees
-  9. 🌐 **Global / All Locations (Rest of World Fallback):** Captures remaining hubs (Singapore, Japan, Israel, Brazil, or profiles without a country tag) with $O(1)$ deduplication
-* **Instant In-Memory Deduplication:** Uses canonical URL hashing to ensure any profile seen across multiple shards is only recorded once.
+* **Instant In-Memory & Final File Deduplication:** Uses canonical URL hashing during scan plus an atomic deduplication pass on the `.txt` cache file so any profile seen across multiple shards is only recorded once.
 * **Shard & Page-Level Checkpointing:** Automatically saves state to `/tmp/<company>_employees_raw.json` after every page. If interrupted via `Ctrl+C`, it saves all employees gathered so far, and resumes seamlessly on the next run.
 
 ### Local Smart Seniority Ranking & Country Sub-Priority
-* Filters out past employees, external agencies, and non-relevant roles, then ranks active employees by **Seniority Tier first** and **Country Sub-Priority second**:
+* Filters out past employees, external agencies, anonymous `"LinkedIn Member"` profiles, and non-relevant roles, then ranks active employees by **Seniority Tier first** and **Country Sub-Priority second**:
   1. 🇨🇦 **Canada:** `+10 points`
   2. 🇺🇸 **United States:** `+5 points`
   3. 🌐 **Rest of the World:** `+0 points`
 * **Strict Tier Boundary Invariance:** Because adjacent tiers are separated by at least 60 points, the country sub-priority (`+10` / `+5` / `+0`) acts strictly as an intra-tier tie-breaker. A higher-tier candidate anywhere in the world (e.g., a Senior Recruiter in Germany at `1600`) will **always** rank above a lower-tier candidate in Canada (e.g., a Junior Developer in Canada at `460`).
-* **`--important` Default Threshold (`Score >= 720`):** Running `python3 linkedin-connector.py "<company>"` connects to all `PENDING` candidates from **Tier 1A (`2000`) down to Tier 3B: Engineering Managers (`720`)**, skipping everyone scored below `720`.
+* **`--important` Default Threshold (`Score >= 720`):** Running `python3 linkedin-connector.py "<company>"` connects to all `CONNECTION NO SENT` candidates from **Tier 1A (`2000`) down to Tier 3B: Engineering Managers (`720`)**, skipping everyone scored below `720`.
 
 | Tier | Role Category | Score | Example Titles |
 | :--- | :--- | :--- | :--- |

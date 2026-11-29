@@ -165,20 +165,64 @@ def load_known_statuses(company_name: str) -> Dict[str, str]:
     """
     Loads all known non-'CONNECTION NO SENT' statuses from both the existing company cache file
     and global state file so --rescan never wipes historical progress.
+    Reads the company cache file directly without triggering redundant disk rewrites.
     """
     known: Dict[str, str] = {}
     global_state = load_global_state()
     for u_lower, st in global_state.get("statuses", {}).items():
-        if st != "CONNECTION NO SENT":
-            known[u_lower] = st
+        st_clean = st.strip().upper()
+        if st_clean and st_clean != "CONNECTION NO SENT":
+            known[u_lower] = st_clean
 
-    for c in load_cached_employees(company_name):
-        norm = normalize_profile_url(c["url"]).lower()
-        st = c.get("status", "CONNECTION NO SENT").strip().upper()
-        if st != "CONNECTION NO SENT":
-            known[norm] = st
+    cache_path = get_cache_filepath(company_name)
+    if os.path.exists(cache_path):
+        try:
+            with open(cache_path, "r", encoding="utf-8") as f:
+                for line in f:
+                    raw = line.strip()
+                    if not raw or raw.startswith("#"):
+                        continue
+                    parts = raw.split("\t")
+                    if len(parts) >= 5:
+                        norm = normalize_profile_url(parts[1].strip()).lower()
+                        st = parts[4].strip().upper()
+                        if st and st != "CONNECTION NO SENT":
+                            if STATUS_PRIORITY.get(st, 0) >= STATUS_PRIORITY.get(known.get(norm, ""), 0):
+                                known[norm] = st
+        except Exception:
+            pass
 
     return known
+
+
+def load_known_profiles(company_name: str) -> Dict[str, Dict[str, str]]:
+    """
+    Loads historical profile metadata (location, headline, status) from an existing company cache file
+    so that --rescan preserves previously known locations or statuses if a card omits a subtitle.
+    """
+    profiles: Dict[str, Dict[str, str]] = {}
+    cache_path = get_cache_filepath(company_name)
+    if not os.path.exists(cache_path):
+        return profiles
+
+    try:
+        with open(cache_path, "r", encoding="utf-8") as f:
+            for line in f:
+                raw = line.strip()
+                if not raw or raw.startswith("#"):
+                    continue
+                parts = raw.split("\t")
+                if len(parts) >= 5:
+                    norm = normalize_profile_url(parts[1].strip()).lower()
+                    profiles[norm] = {
+                        "name": parts[0].strip(),
+                        "headline": parts[2].strip(),
+                        "location": parts[3].strip(),
+                        "status": parts[4].strip().upper() or "CONNECTION NO SENT"
+                    }
+    except Exception:
+        pass
+    return profiles
 
 
 # Status precedence when merging duplicate profile entries in a TXT cache file
@@ -196,23 +240,21 @@ def deduplicate_txt_cache_file(filepath: str) -> Tuple[int, int]:
     """
     Performs a full deduplication pass across a 5-column tab-separated employee cache file (.txt):
       Columns: Full Name \t LinkedIn URL \t Headline \t Location \t Status
-    Deduplicates by:
-      1. Canonical normalized LinkedIn profile URL (`https://www.linkedin.com/in/<vanity>`), AND
-      2. Exact (Full Name + Headline) signature (in case a person has multiple vanity/ID URLs).
-    If a duplicate is found:
-      - Keeps the highest-ranked (first) position in the file.
-      - Preserves the highest-priority connection status (CONNECTION SENT > ALREADY_CONTACT > SKIPPED > CONNECTION NO SENT).
-      - Preserves the more detailed location and headline strings.
-    Atomically rewrites the file.
+    Deduplicates strictly by canonical normalized LinkedIn profile URL (`https://www.linkedin.com/in/<vanity>`)
+    so distinct employees who happen to share the same name and generic headline are never falsely merged.
+    Also synchronizes any higher-priority statuses from global `connect_state.json` and filters out
+    anonymous 'LinkedIn Member' rows.
+    Only rewrites the file on disk when duplicate rows, anonymous rows, or unsynced statuses are found.
     Returns: (unique_count, duplicates_removed_count)
     """
     if not os.path.exists(filepath):
         return 0, 0
 
+    global_statuses = load_global_state().get("statuses", {})
     unique_entries: List[Dict[str, str]] = []
     url_to_idx: Dict[str, int] = {}
-    name_hl_to_idx: Dict[str, int] = {}
     duplicates_removed = 0
+    needs_rewrite = False
 
     try:
         with open(filepath, "r", encoding="utf-8") as f:
@@ -222,23 +264,38 @@ def deduplicate_txt_cache_file(filepath: str) -> Tuple[int, int]:
                     continue
                 parts = raw.split("\t")
                 if len(parts) < 5:
+                    needs_rewrite = True
                     continue
 
                 name = parts[0].replace("\t", " ").strip()
-                url = normalize_profile_url(parts[1].strip())
+                if not name or name.lower() == "linkedin member":
+                    duplicates_removed += 1
+                    needs_rewrite = True
+                    continue
+
+                raw_url = parts[1].strip()
+                url = normalize_profile_url(raw_url)
+                if url != raw_url:
+                    needs_rewrite = True
                 headline = parts[2].replace("\t", " ").strip()
                 location = parts[3].replace("\t", " ").strip()
                 status = parts[4].strip().upper() or "CONNECTION NO SENT"
 
                 url_key = url.lower()
-                name_hl_key = f"{name.lower()}::{headline.lower()}" if (name and headline) else ""
+                global_st = global_statuses.get(url_key)
+                if global_st and STATUS_PRIORITY.get(global_st, 0) > STATUS_PRIORITY.get(status, 0):
+                    status = global_st
+                    needs_rewrite = True
+
+                # Auto-upgrade 1st degree badge in headline if still marked CONNECTION NO SENT
+                if status == "CONNECTION NO SENT" and ("• 1st" in headline.lower() or "1st degree" in headline.lower()):
+                    status = "ALREADY_CONTACT"
+                    needs_rewrite = True
 
                 existing_idx = url_to_idx.get(url_key)
-                if existing_idx is None and name_hl_key:
-                    existing_idx = name_hl_to_idx.get(name_hl_key)
-
                 if existing_idx is not None:
                     duplicates_removed += 1
+                    needs_rewrite = True
                     existing = unique_entries[existing_idx]
                     if STATUS_PRIORITY.get(status, 0) > STATUS_PRIORITY.get(existing["status"], 0):
                         existing["status"] = status
@@ -256,15 +313,14 @@ def deduplicate_txt_cache_file(filepath: str) -> Tuple[int, int]:
                         "status": status
                     })
                     url_to_idx[url_key] = idx
-                    if name_hl_key:
-                        name_hl_to_idx[name_hl_key] = idx
 
-        tmp_filepath = filepath + ".dedup.tmp"
-        with open(tmp_filepath, "w", encoding="utf-8") as f:
-            f.write("# Full Name\tLinkedIn URL\tHeadline\tLocation\tStatus\n")
-            for item in unique_entries:
-                f.write(f"{item['name']}\t{item['url']}\t{item['headline']}\t{item['location']}\t{item['status']}\n")
-        os.replace(tmp_filepath, filepath)
+        if needs_rewrite:
+            tmp_filepath = filepath + ".dedup.tmp"
+            with open(tmp_filepath, "w", encoding="utf-8") as f:
+                f.write("# Full Name\tLinkedIn URL\tHeadline\tLocation\tStatus\n")
+                for item in unique_entries:
+                    f.write(f"{item['name']}\t{item['url']}\t{item['headline']}\t{item['location']}\t{item['status']}\n")
+            os.replace(tmp_filepath, filepath)
     except Exception as e:
         log(f"[-] Warning: Could not deduplicate cache file {filepath}: {e}")
 
@@ -276,10 +332,10 @@ def load_cached_employees(company_name: str) -> List[Dict[str, Any]]:
     if not os.path.exists(cache_path):
         return []
 
-    # Run deduplication pass across the cache file before loading
+    # Run deduplication and global status sync pass across the cache file before loading
     _, dups = deduplicate_txt_cache_file(cache_path)
     if dups > 0:
-        log(f"[*] Deduplication pass removed {dups} duplicate entry/entries from {cache_path}")
+        log(f"[*] Deduplication pass removed {dups} duplicate/anonymous entry/entries from {cache_path}")
 
     candidates = []
     try:
@@ -329,7 +385,8 @@ def save_employees_to_txt(filepath: str, candidates: List[Dict[str, Any]]):
 
 def update_candidate_status_in_cache(company_name: str, candidate_url: str, new_status: str):
     """Updates candidate status (5th column) in ~/.linkedscript/<company>_employees.txt and global state."""
-    save_global_state(candidate_url, new_status)
+    clean_status = new_status.strip().upper() or "CONNECTION NO SENT"
+    save_global_state(candidate_url, clean_status)
     cache_path = get_cache_filepath(company_name)
     if not os.path.exists(cache_path):
         return
@@ -353,7 +410,7 @@ def update_candidate_status_in_cache(company_name: str, candidate_url: str, new_
                     location = parts[3].strip()
 
                     if url.lower() == clean_target:
-                        updated_lines.append(f"{name}\t{url}\t{headline}\t{location}\t{new_status}\n")
+                        updated_lines.append(f"{name}\t{url}\t{headline}\t{location}\t{clean_status}\n")
                     else:
                         updated_lines.append(line if line.endswith("\n") else line + "\n")
                 else:
@@ -897,6 +954,10 @@ def calculate_smart_score(
     co_lower = target_company.lower().strip()
 
     # --- 1. Hard negative exclusions ---
+    # Reject anonymous / hidden LinkedIn profiles ("LinkedIn Member")
+    if not name or name.strip().lower() == "linkedin member":
+        return False, 0, "Excluded (Anonymous LinkedIn Member)"
+
     # Discard OpenVPN profiles (often automated VPN setup tutorials or spam)
     if "openvpn" in combined_all or "open vpn" in combined_all:
         return False, 0, "Excluded (OpenVPN)"
@@ -1298,7 +1359,7 @@ async def parse_cards_on_page(cdp: ResilientCDPClient) -> List[Dict[str, str]]:
                 if (!location) location = contentLines[1] || '';
             }
 
-            if (!name) continue;
+            if (!name || name.toLowerCase() === 'linkedin member') continue;
 
             results.push({
                 url: rawHref,
@@ -1318,8 +1379,8 @@ async def parse_cards_on_page(cdp: ResilientCDPClient) -> List[Dict[str, str]]:
 # MULTI-SHARD DEFINITIONS (Bypassing LinkedIn's 1,000-Profile Search Ceiling)
 # ==============================================================================
 # LinkedIn caps standard search queries at 100 pages * 10 results = 1,000 profiles.
-# Slicing the company pool across 9 targeted regional & fallback shards expands
-# the potential extractable pool up to 9,000 employees while focusing on Canada/US first.
+# Slicing the company pool across 8 targeted regional & connection-degree shards expands
+# the potential extractable pool up to 8,000 employees while focusing on Canada/US/Europe/Mexico/ANZ.
 # ==============================================================================
 SCAN_SHARDS: List[Dict[str, Any]] = [
     {
@@ -1370,12 +1431,6 @@ SCAN_SHARDS: List[Dict[str, Any]] = [
         "geo": ["101452733", "105490917"],  # 101452733 = Australia, 105490917 = New Zealand
         "network": None,        # Single search captures all
         "country_tag": "Australia & NZ"
-    },
-    {
-        "name": "Global / All Locations (Rest of World Fallback)",
-        "geo": None,            # Captures remaining hubs (Singapore, Japan, Israel, Brazil, etc.)
-        "network": None,        # O(1) deduplication skips anyone already found in Shards 1-8
-        "country_tag": ""
     }
 ]
 
@@ -1406,7 +1461,7 @@ async def scan_all_employees_to_cache(
     force_rescan: bool = False
 ) -> List[Dict[str, Any]]:
     """
-    Scans ALL employees for the given company across 9 targeted geographic and connection-degree shards:
+    Scans ALL employees for the given company across 8 targeted geographic and connection-degree shards:
       1. Canada (2nd Degree)
       2. Canada (3rd+ Degree)
       3. United States (2nd Degree)
@@ -1415,8 +1470,7 @@ async def scan_all_employees_to_cache(
       6. Europe, UK, Switzerland & Ukraine (3rd+ Degree)
       7. Mexico
       8. Australia & New Zealand
-      9. Global / All Locations (Rest of World Fallback)
-    Bypasses LinkedIn's 1,000-profile search ceiling (potential pool of up to 9,000 profiles),
+    Bypasses LinkedIn's 1,000-profile search ceiling (potential pool of up to 8,000 profiles),
     deduplicates profiles in O(1) memory, supports shard & page-level checkpoint resume from /tmp/,
     and sorts locally by seniority + tier-safe location booster before saving to ~/.linkedscript/<company>_employees.txt.
     """
@@ -1425,10 +1479,20 @@ async def scan_all_employees_to_cache(
     sorted_tmp_path = f"/tmp/{slug}_employees_sorted.txt"
     final_cache_path = get_cache_filepath(company_name)
 
-    # Preserve historical CONNECTION SENT / SKIPPED_EMAIL / ALREADY_CONTACT statuses across rescans
+    # Preserve historical CONNECTION SENT / SKIPPED_EMAIL / ALREADY_CONTACT statuses and profile metadata across rescans
     known_statuses = load_known_statuses(company_name)
+    known_profiles = load_known_profiles(company_name)
     if known_statuses:
         log(f"[*] Loaded {len(known_statuses)} historical profile status record(s) to preserve across scan.")
+
+    # When forcing a fresh rescan, immediately clear stale /tmp/ checkpoints
+    if force_rescan:
+        for stale_tmp in (raw_tmp_path, sorted_tmp_path):
+            if os.path.exists(stale_tmp):
+                try:
+                    os.remove(stale_tmp)
+                except Exception:
+                    pass
 
     log(f"\n=======================================================")
     log(f"Stage 2: MULTI-SHARD FULL SCAN of All Employees at [{company_name}]")
@@ -1450,8 +1514,11 @@ async def scan_all_employees_to_cache(
             if isinstance(ckpt, dict) and ckpt.get("company", "").lower() == company_name.lower().strip():
                 for c in ckpt.get("candidates", []):
                     u_key = normalize_profile_url(c["url"]).lower()
+                    c["location"] = c.get("location", "") or known_profiles.get(u_key, {}).get("location", "")
                     if u_key in known_statuses:
                         c["status"] = known_statuses[u_key]
+                    else:
+                        c["status"] = c.get("status", "CONNECTION NO SENT").strip().upper() or "CONNECTION NO SENT"
                     all_scanned_map[u_key] = c
                 start_shard_idx = int(ckpt.get("last_shard_idx", 0))
                 start_page = int(ckpt.get("last_page", 0)) + 1
@@ -1543,7 +1610,10 @@ async def scan_all_employees_to_cache(
                     # Ensure the candidate's location string explicitly includes the shard's geographic tag
                     # (e.g. "Canada" or "United States") so even smaller cities/suburbs or cards with blank
                     # location subtitles are 100% guaranteed to retain their geographic code in the TXT cache!
-                    raw_card_loc = card.get("location", "").strip()
+                    prev_prof = known_profiles.get(u_key, {})
+                    raw_card_loc = card.get("location", "").strip() or prev_prof.get("location", "")
+                    if not card.get("headline", "").strip() and prev_prof.get("headline"):
+                        card["headline"] = prev_prof["headline"]
                     shard_country_tag = shard.get("country_tag", "").strip()
                     if shard_country_tag:
                         _, detected_lbl = get_location_boost(raw_card_loc, card.get("headline", ""))
@@ -1626,9 +1696,15 @@ async def scan_all_employees_to_cache(
         interrupted = True
         log(f"\n{YELLOW}[!] Scan interrupted by user (Ctrl+C). Sorting and saving {len(all_scanned_map)} collected employees so far...{RESET}")
 
-    # Locally sort all collected employees by title seniority score
+    # Locally sort all collected employees by title seniority score (with deterministic tie-breaking)
     candidate_list = list(all_scanned_map.values())
-    candidate_list.sort(key=lambda x: x["score"], reverse=True)
+    candidate_list.sort(
+        key=lambda x: (
+            -x.get("score", 0),
+            STATUS_PRIORITY.get(x.get("status", "CONNECTION NO SENT"), 0),
+            x.get("name", "").lower()
+        )
+    )
 
     if candidate_list:
         save_employees_to_txt(sorted_tmp_path, candidate_list)
@@ -1650,7 +1726,8 @@ async def scan_all_employees_to_cache(
 
     log("Top 15 prioritized candidates in the cache file:")
     for i, c in enumerate(candidate_list[:15], 1):
-        log(f"  {i}. [{c['tier']} | Score {c['score']} | {c['status']}] {c['name']} — {c['headline'][:65]}")
+        loc_disp = f" [{c.get('location')}]" if c.get("location") else ""
+        log(f"  {i}. [{c['tier']} | Score {c['score']} | {c['status']}] {c['name']}{loc_disp} — {c['headline'][:65]}")
 
     if interrupted:
         sys.exit(0)
@@ -1912,7 +1989,10 @@ async def send_invite_to_candidate(cdp: ResilientCDPClient, candidate: Dict[str,
                 return 'already_1st';
             }
 
-            const els = Array.from(topCard.querySelectorAll('button, a')).filter(el => el.offsetParent !== null);
+            const els = Array.from(topCard.querySelectorAll('button, a, div[role="button"]')).filter(el => {
+                const rect = el.getBoundingClientRect();
+                return rect.width > 0 && rect.height > 0;
+            });
 
             // Check if Pending / Withdraw is already visible on top card
             const isPending = els.some(el => {
@@ -1958,7 +2038,10 @@ async def send_invite_to_candidate(cdp: ResilientCDPClient, candidate: Dict[str,
             menu_action = await cdp.eval("""
             (() => {
                 const items = Array.from(document.querySelectorAll('[role="menuitem"], .artdeco-dropdown__item, a, button, div[role="button"]'))
-                    .filter(el => el.offsetParent !== null);
+                    .filter(el => {
+                        const rect = el.getBoundingClientRect();
+                        return rect.width > 0 && rect.height > 0;
+                    });
 
                 // Check for Remove connection (1st degree) or Pending/Withdraw
                 for (const item of items) {
@@ -2065,7 +2148,7 @@ async def connect_top_candidates_from_cache(
         while skipping all candidates scored below 720.
       - `count=<N>` (explicit number of connections specified):
         Connects to the top N CONNECTION NO SENT candidates from the cache.
-    Updates the 4th column in the txt file live:
+    Updates the 5th column in the txt file live:
       - CONNECTION SENT: Invitation confirmed in Sent list.
       - ALREADY_CONTACT: Already 1st-degree or pending.
       - SKIPPED_EMAIL: Requires private email.
@@ -2082,11 +2165,22 @@ async def connect_top_candidates_from_cache(
     # Sync any known global connected/skipped URLs into the cache before starting
     known_statuses = load_known_statuses(company_name)
 
-    # Annotate each candidate with their live calculated score & tier
+    # Annotate each candidate with their live calculated score & tier, and pre-sync any known/1st-degree statuses
     for c in candidates:
         _, score, tier_name = score_cached_candidate(c, company_name)
         c["score"] = score
         c["tier"] = tier_name
+        u_norm = normalize_profile_url(c["url"])
+        u_key = u_norm.lower()
+        st = c.get("status", "CONNECTION NO SENT").strip().upper()
+        hl_lower = c.get("headline", "").lower()
+        if st == "CONNECTION NO SENT":
+            if u_key in known_statuses:
+                c["status"] = known_statuses[u_key]
+                update_candidate_status_in_cache(company_name, u_norm, c["status"])
+            elif "• 1st" in hl_lower or "1st degree" in hl_lower:
+                c["status"] = "ALREADY_CONTACT"
+                update_candidate_status_in_cache(company_name, u_norm, "ALREADY_CONTACT")
 
     if important_only:
         eligible_candidates = [c for c in candidates if c.get("score", 0) >= IMPORTANT_MIN_SCORE]
@@ -2094,7 +2188,6 @@ async def connect_top_candidates_from_cache(
         pending_eligible = sum(
             1 for c in eligible_candidates
             if c.get("status", "CONNECTION NO SENT").strip().upper() == "CONNECTION NO SENT"
-            and normalize_profile_url(c["url"]).lower() not in known_statuses
         )
         target_count = pending_eligible if count is None else min(count, pending_eligible)
         mode_desc = f"--important mode (Score >= {IMPORTANT_MIN_SCORE} inclusive, skipping {low_score_skipped} lower-scored profiles)"
@@ -2111,7 +2204,7 @@ async def connect_top_candidates_from_cache(
     if important_only:
         log(f"Eligible Pool (Score >= {IMPORTANT_MIN_SCORE}): {len(eligible_candidates)} total | {target_count} CONNECTION NO SENT to connect | {low_score_skipped} skipped (< {IMPORTANT_MIN_SCORE})")
     else:
-        log(f"Goal: Send {target_count} NEW invitations (updates 4th column in cache)")
+        log(f"Goal: Send {target_count} NEW invitations (updates 5th column in cache)")
     log(f"Cadence: 1 minute + 1-2m randomized timeout (ms precision)")
     log(f"=======================================================")
 
@@ -2120,6 +2213,7 @@ async def connect_top_candidates_from_cache(
         return
 
     sent_count = 0
+    skipped_in_session = 0
     candidate_idx = 0
 
     while sent_count < target_count and candidate_idx < len(eligible_candidates):
@@ -2127,7 +2221,6 @@ async def connect_top_candidates_from_cache(
         candidate_idx += 1
 
         u = normalize_profile_url(c["url"])
-        u_key = u.lower()
         name = c.get("name", "Unknown")
         status = c.get("status", "CONNECTION NO SENT").strip().upper()
         score = c.get("score", 0)
@@ -2136,25 +2229,16 @@ async def connect_top_candidates_from_cache(
         if important_only and score < IMPORTANT_MIN_SCORE:
             continue
 
-        if status == "CONNECTION NO SENT" and u_key in known_statuses:
-            status = known_statuses[u_key]
-            update_candidate_status_in_cache(company_name, u, status)
-
         # Skip non-pending without advancing counter
         if status != "CONNECTION NO SENT":
             log(f"[*] Skipping {name} [{tier} | Score {score}]: status is '{status}' in cache. (Progress: {sent_count}/{target_count})")
             continue
 
-        # Check search badge for 1st degree
-        headline_meta = c.get("headline", "").lower()
-        if "• 1st" in headline_meta or "1st degree" in headline_meta:
-            log(f"[*] Skipping {name}: 1st-degree connection already in your contacts. (Progress: {sent_count}/{target_count})")
-            update_candidate_status_in_cache(company_name, u, "ALREADY_CONTACT")
-            continue
-
         log(f"\n-------------------------------------------------------")
         log(f"Candidate #{candidate_idx} (Target {sent_count + 1}/{target_count}): {BOLD}{name}{RESET} @ {company_name}")
         log(f"Tier & Score: {CYAN}{tier} (Score: {score}){RESET}")
+        if c.get("location"):
+            log(f"Location: {c.get('location')}")
         log(f"Headline: {c.get('headline', '')[:75]}")
         log(f"-------------------------------------------------------")
 
@@ -2178,18 +2262,27 @@ async def connect_top_candidates_from_cache(
             sys.exit(1)
 
         if result == "requires_email":
+            skipped_in_session += 1
+            if important_only and count is None:
+                target_count = max(sent_count, target_count - 1)
             log(f"[*] {name} requires private email. Marking 'SKIPPED_EMAIL' in cache without advancing counter (Progress: {sent_count}/{target_count}).")
             update_candidate_status_in_cache(company_name, u, "SKIPPED_EMAIL")
             await asyncio.sleep(2.0)
             continue
 
         if result == "no_connect_option":
+            skipped_in_session += 1
+            if important_only and count is None:
+                target_count = max(sent_count, target_count - 1)
             log(f"[*] {name} has no connect option (Follow-only). Marking 'SKIPPED_NO_CONNECT' in cache without advancing counter (Progress: {sent_count}/{target_count}).")
             update_candidate_status_in_cache(company_name, u, "SKIPPED_NO_CONNECT")
             await asyncio.sleep(2.0)
             continue
 
         if result == "already_connected":
+            skipped_in_session += 1
+            if important_only and count is None:
+                target_count = max(sent_count, target_count - 1)
             log(f"[*] {name} is already in contacts/pending. Marking 'ALREADY_CONTACT' in cache without advancing counter (Progress: {sent_count}/{target_count}).")
             update_candidate_status_in_cache(company_name, u, "ALREADY_CONTACT")
             await asyncio.sleep(2.0)
@@ -2222,7 +2315,9 @@ async def connect_top_candidates_from_cache(
                 await asyncio.sleep(min(30.0, remaining))
 
     if sent_count < target_count:
-        log(f"\n{YELLOW}[NOTICE]{RESET} Processed all eligible candidates in cache. Total sent: {sent_count}/{target_count}.")
+        log(f"\n{YELLOW}[NOTICE]{RESET} Processed all eligible candidates in cache. Total sent: {sent_count}/{target_count} (Skipped during session: {skipped_in_session}).")
+    elif important_only and count is None and skipped_in_session > 0:
+        log(f"\n[{GREEN}DONE{RESET}] Processed all important candidates (Score >= {IMPORTANT_MIN_SCORE}): {sent_count} CONNECTION SENT, {skipped_in_session} skipped.")
 
 
 # ==============================================================================
@@ -2234,7 +2329,7 @@ async def connect_top_candidates_from_cache(
 #   3. Initializes Brave in clean, isolated single-window mode.
 #   4. Verifies active LinkedIn authentication.
 #   5. Evaluates cache status: skips scan on cache hit unless `--rescan` is requested.
-#   6. Runs 9-shard multi-region scan if cache is missing or rescan requested.
+#   6. Runs 8-shard multi-region scan if cache is missing or rescan requested.
 #   7. Executes double-verified connection loop (unless `--scan-only` is passed).
 # ==============================================================================
 
@@ -2282,7 +2377,13 @@ def resort_cache_file(company_name: str):
         c["status"] = c.get("status", "CONNECTION NO SENT").strip().upper()
         valid_candidates.append(c)
 
-    valid_candidates.sort(key=lambda x: x["score"], reverse=True)
+    valid_candidates.sort(
+        key=lambda x: (
+            -x.get("score", 0),
+            STATUS_PRIORITY.get(x.get("status", "CONNECTION NO SENT"), 0),
+            x.get("name", "").lower()
+        )
+    )
     save_employees_to_txt(cache_path, valid_candidates)
     if removed_count > 0:
         print(f"[*] Filtered out {removed_count} non-matching/excluded profile(s) during re-sort.")
@@ -2363,7 +2464,7 @@ def parse_args():
       - Explicit count:        python3 linkedin-connector.py "Shopify" 5
       - Flagged count:         python3 linkedin-connector.py --company "Shopify" --count 5
       - Modifiers:             --important (connects all candidates with Score >= 720 inclusive),
-                               --rescan (forces fresh 9-shard scrape), --resort (fast local re-sort),
+                               --rescan (forces fresh 8-shard scrape), --resort (fast local re-sort),
                                --scan-only (scans and builds cache without connecting),
                                --status / --stats (prints offline cache breakdown)
     """
@@ -2497,7 +2598,7 @@ async def main_unified():
             else:
                 log(f"[*] No existing cache found for {company_name}. Starting FULL company scan...")
 
-            # Executes 9-shard geographic & degree search pipeline
+            # Executes 8-shard geographic & degree search pipeline
             await scan_all_employees_to_cache(cdp, company_name, force_rescan=force_rescan)
 
         if scan_only:
