@@ -918,8 +918,9 @@ async def parse_cards_on_page(cdp: ResilientCDPClient) -> List[Dict[str, str]]:
 
 async def scan_all_employees_to_cache(cdp: ResilientCDPClient, company_name: str) -> List[Dict[str, Any]]:
     """
-    Scans employees for the given company using official `currentCompany` facet ID (when available),
-    preserves any historical statuses on rescan, and atomically saves to ~/.linkedscript/<company>_employees.txt.
+    Scans ALL employees for the given company using a single classic company filter search
+    (NO role keywords on LinkedIn search - avoids LinkedIn's AI search and dumps the full company list),
+    then sorts and prioritizes all employees locally by title and saves to ~/.linkedscript/<company>_employees.txt.
     """
     slug = get_company_slug(company_name)
     raw_tmp_path = f"/tmp/{slug}_employees_raw.json"
@@ -932,143 +933,135 @@ async def scan_all_employees_to_cache(cdp: ResilientCDPClient, company_name: str
         log(f"[*] Loaded {len(known_statuses)} historical profile status record(s) to preserve across scan.")
 
     log(f"\n=======================================================")
-    log(f"Stage 2: FULL SCAN of Employees at [{company_name}]")
+    log(f"Stage 2: FULL SCAN of All Employees at [{company_name}]")
+    log(f"Mode: Single Classic Company Filter (No Role Keywords) -> Local Smart Sort")
     log(f"Temporary workspace: {raw_tmp_path}")
     log(f"Final persistent destination: {final_cache_path}")
     log(f"=======================================================\n")
 
     company_facet = await resolve_company_facet(cdp, company_name)
     has_facet = bool(company_facet)
-    co_prefix = "" if has_facet else f"{company_name} "
 
-    queries = [
-        # Tier 1: Recruiters & HR (Highest Priority)
-        ("Tier 1A: Head of Talent", f'{co_prefix}"head of talent" OR "director of talent"', 6),
-        ("Tier 1B: Technical Recruiters", f'{co_prefix}"technical recruiter"', 10),
-        ("Tier 1C: Talent Acquisition", f'{co_prefix}"talent acquisition"', 10),
-        ("Tier 1D: Recruiters", f'{co_prefix}recruiter', 12),
-        ("Tier 1E: Sourcers & People Ops", f'{co_prefix}"talent sourcer" OR "people partner"', 6),
-        
-        # Tier 2: Product & Executives
-        ("Tier 2A: Executives", f'{co_prefix}CEO OR CTO OR founder', 5),
-        ("Tier 2B: Product Directors", f'{co_prefix}"director of product" OR "head of product"', 6),
-        ("Tier 2C: Product Managers", f'{co_prefix}"product manager"', 10),
-
-        # Tier 3: Engineering Leadership & Senior Tech
-        ("Tier 3A: Engineering Directors", f'{co_prefix}"director of engineering" OR "vp of engineering"', 6),
-        ("Tier 3B: Engineering Managers", f'{co_prefix}"engineering manager"', 10),
-        ("Tier 3C: Architects & Staff", f'{co_prefix}architect OR "staff engineer"', 10),
-        ("Tier 3D: Senior Developers", f'{co_prefix}"senior software engineer" OR "senior developer"', 10),
-        
-        # Tier 4: General Employees (Catch-all)
-        ("Tier 4: General Employees", "" if has_facet else f'{company_name}', 12)
-    ]
+    if has_facet:
+        facet_param = urllib.parse.quote(company_facet)
+        base_search_url = f"https://www.linkedin.com/search/results/people/?currentCompany={facet_param}&origin=COMPANY_PAGE_CANNED_SEARCH"
+        log(f"[*] Using classic company employee list: {base_search_url}")
+    else:
+        enc_co = urllib.parse.quote(company_name)
+        base_search_url = f"https://www.linkedin.com/search/results/people/?keywords={enc_co}&origin=CLUSTER_EXPANSION"
+        log(f"[*] Using cluster expansion company search: {base_search_url}")
 
     all_scanned_map: Dict[str, Dict[str, Any]] = {}
-    pages_visited = 0
+    consecutive_empty_pages = 0
 
-    for cat_label, q, max_pages in queries:
-        log(f"[*] Scanning Category: [{BOLD}{cat_label}{RESET}] Query: {q or '(All Current Employees)'}")
-        consecutive_empty_pages = 0
+    # LinkedIn classic search supports up to 100 pages (10 results per page = up to 1,000 employees)
+    for page in range(1, 101):
+        search_url = base_search_url if page == 1 else f"{base_search_url}&page={page}"
 
-        for page in range(1, max_pages + 1):
-            enc_q = urllib.parse.quote(q) if q else ""
-            if has_facet:
-                facet_param = urllib.parse.quote(company_facet)
-                search_url = f"https://www.linkedin.com/search/results/people/?currentCompany={facet_param}&origin=FACETED_SEARCH"
-                if enc_q:
-                    search_url += f"&keywords={enc_q}"
+        await cdp.navigate(search_url, wait_sec=random.uniform(3.2, 4.6))
+
+        # Smooth human scroll to bottom so all 10 cards and the Next pagination button render
+        scroll_steps = random.randint(3, 4)
+        for _ in range(scroll_steps):
+            scroll_px = random.randint(500, 750)
+            await cdp.eval(f"window.scrollBy(0, {scroll_px});")
+            await asyncio.sleep(random.uniform(0.25, 0.45))
+
+        page_state = await cdp.eval("""
+        (() => {
+            const body = document.body ? document.body.innerText.toLowerCase() : '';
+            const url = window.location.href.toLowerCase();
+            const nextBtn = Array.from(document.querySelectorAll('button')).find(
+                b => (b.innerText || '').trim() === 'Next' || (b.getAttribute('aria-label') || '') === 'Next'
+            );
+            return {
+                body,
+                url,
+                hasNext: !!(nextBtn && !nextBtn.disabled)
+            };
+        })()
+        """) or {}
+
+        body_text = page_state.get("body", "")
+        curr_url = page_state.get("url", "")
+        has_next = page_state.get("hasNext", False)
+
+        # Check for LinkedIn Commercial Use Limit or Security Checkpoint
+        if "commercial use limit" in body_text or "/checkpoint/" in curr_url:
+            log(f"{RED}[!] ALERT: LinkedIn search limit or checkpoint detected! Saving collected profiles immediately...{RESET}")
+            break
+
+        if "no results found" in body_text or "try removing filters" in body_text:
+            log(f"    Page {page}: No further results.")
+            break
+
+        cards = await parse_cards_on_page(cdp)
+        new_on_page = 0
+
+        for card in cards:
+            norm_u = normalize_profile_url(card["url"])
+            u_key = norm_u.lower()
+            if u_key in all_scanned_map:
+                continue
+
+            is_valid, score, tier_name = calculate_smart_score(
+                card.get("name", ""),
+                card.get("headline", ""),
+                card.get("full", ""),
+                company_name,
+                enforced_company_facet=has_facet
+            )
+
+            if not is_valid or score <= 0:
+                continue
+
+            full_meta = (card.get("full", "") + " " + card.get("headline", "")).lower()
+            if u_key in known_statuses:
+                initial_status = known_statuses[u_key]
+            elif "• 1st" in full_meta or "1st degree" in full_meta:
+                initial_status = "ALREADY_CONTACT"
             else:
-                search_url = f"https://www.linkedin.com/search/results/people/?keywords={enc_q}&origin=GLOBAL_SEARCH_HEADER"
+                initial_status = "PENDING"
 
-            if page > 1:
-                search_url += f"&page={page}"
+            card["url"] = norm_u
+            card["target_company"] = company_name
+            card["score"] = score
+            card["tier"] = tier_name
+            card["status"] = initial_status
 
-            await cdp.navigate(search_url, wait_sec=random.uniform(3.2, 4.8))
-            pages_visited += 1
+            all_scanned_map[u_key] = card
+            new_on_page += 1
 
-            # Randomized human scrolling to render lazy cards
-            scroll_steps = random.randint(2, 4)
-            for _ in range(scroll_steps):
-                scroll_px = random.randint(480, 780)
-                await cdp.eval(f"window.scrollBy(0, {scroll_px});")
-                await asyncio.sleep(random.uniform(0.25, 0.55))
+        log(f"    Page {page}/100: +{new_on_page} employees dumped (Total in /tmp/: {len(all_scanned_map)})")
 
-            body_text = (await cdp.eval("document.body ? document.body.innerText : ''") or "").lower()
-            curr_url = (await cdp.eval("window.location.href") or "").lower()
+        # Flush raw progress to /tmp/ on every page
+        try:
+            with open(raw_tmp_path, "w", encoding="utf-8") as f:
+                json.dump(list(all_scanned_map.values()), f, indent=2)
+        except Exception:
+            pass
 
-            # Check for LinkedIn Commercial Use Limit or Security Checkpoint
-            if "commercial use limit" in body_text or "/checkpoint/" in curr_url:
-                log(f"{RED}[!] ALERT: LinkedIn search limit or checkpoint detected! Saving collected profiles immediately...{RESET}")
+        if not cards or new_on_page == 0:
+            consecutive_empty_pages += 1
+            if consecutive_empty_pages >= 2:
+                log(f"    [>] No more new profiles found after page {page}. Ending scan.")
                 break
+        else:
+            consecutive_empty_pages = 0
 
-            if "no results found" in body_text or "try removing filters" in body_text:
-                log(f"    Page {page}: No further results for query.")
-                break
+        if not has_next:
+            log(f"    [>] Reached last page of search results (page {page}).")
+            break
 
-            cards = await parse_cards_on_page(cdp)
-            new_on_page = 0
+        # Anti-bot breather every 15 search pages
+        if page % 15 == 0:
+            breather = round(random.uniform(10.0, 15.0), 1)
+            log(f"    [*] Anti-bot search breather: pausing {breather}s after {page} pages...")
+            await asyncio.sleep(breather)
+        else:
+            await asyncio.sleep(random.uniform(1.0, 2.0))
 
-            for card in cards:
-                norm_u = normalize_profile_url(card["url"])
-                u_key = norm_u.lower()
-                if u_key in all_scanned_map:
-                    continue
-
-                is_valid, score, tier_name = calculate_smart_score(
-                    card.get("name", ""),
-                    card.get("headline", ""),
-                    card.get("full", ""),
-                    company_name,
-                    enforced_company_facet=has_facet
-                )
-
-                if not is_valid or score <= 0:
-                    continue
-
-                # Check if already 1st-degree contact from card text or historical state
-                full_meta = (card.get("full", "") + " " + card.get("headline", "")).lower()
-                if u_key in known_statuses:
-                    initial_status = known_statuses[u_key]
-                elif "• 1st" in full_meta or "1st degree" in full_meta:
-                    initial_status = "ALREADY_CONTACT"
-                else:
-                    initial_status = "PENDING"
-
-                card["url"] = norm_u
-                card["target_company"] = company_name
-                card["score"] = score
-                card["tier"] = tier_name
-                card["status"] = initial_status
-
-                all_scanned_map[u_key] = card
-                new_on_page += 1
-
-            log(f"    Page {page}: +{new_on_page} verified profiles (Total pool: {len(all_scanned_map)})")
-
-            if new_on_page == 0:
-                consecutive_empty_pages += 1
-                if consecutive_empty_pages >= 2:
-                    log(f"    [>] End of productive results for category.")
-                    break
-            else:
-                consecutive_empty_pages = 0
-
-            # Periodic raw flush to /tmp/
-            try:
-                with open(raw_tmp_path, "w", encoding="utf-8") as f:
-                    json.dump(list(all_scanned_map.values()), f, indent=2)
-            except Exception:
-                pass
-
-            # Anti-bot breather every 15 search pages
-            if pages_visited % 15 == 0:
-                breather = round(random.uniform(10.0, 16.0), 1)
-                log(f"    [*] Anti-bot search breather: pausing {breather}s after {pages_visited} pages...")
-                await asyncio.sleep(breather)
-            else:
-                await asyncio.sleep(random.uniform(1.1, 2.3))
-
+    # Locally sort all collected employees by title seniority score
     candidate_list = list(all_scanned_map.values())
     candidate_list.sort(key=lambda x: x["score"], reverse=True)
 
@@ -1076,12 +1069,12 @@ async def scan_all_employees_to_cache(cdp: ResilientCDPClient, company_name: str
     shutil.copyfile(sorted_tmp_path, final_cache_path)
 
     log(f"\n{BOLD}{GREEN}======================================================{RESET}")
-    log(f"{BOLD}{GREEN}  ✓ FULL SCAN & RANKING COMPLETE!                     {RESET}")
+    log(f"{BOLD}{GREEN}  ✓ FULL SCAN & LOCAL SORT COMPLETE!                  {RESET}")
     log(f"{BOLD}{GREEN}  Total unique verified employees: {len(candidate_list)}              {RESET}")
     log(f"{BOLD}{GREEN}  Cached file saved: {final_cache_path} {RESET}")
     log(f"{BOLD}{GREEN}======================================================{RESET}\n")
 
-    log("Top 15 candidates ranked in the cache file:")
+    log("Top 15 prioritized candidates in the cache file:")
     for i, c in enumerate(candidate_list[:15], 1):
         log(f"  {i}. [{c['tier']} | Score {c['score']} | {c['status']}] {c['name']} — {c['headline'][:65]}")
 

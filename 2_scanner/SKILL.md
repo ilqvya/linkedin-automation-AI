@@ -27,8 +27,8 @@ This module resolves the target company's official LinkedIn `currentCompany` ID 
 | **Tier 3E** | **Software Engineers** | **450** | Software Engineer, Developer, Full Stack, ML Engineer |
 | **Tier 4** | **Other Verified Employees** | **200** | Other verified company employees |
 
-## Safeguards & Filtering
-* **Official `currentCompany` Facet Resolution**: Queries `/search/results/companies/` first to extract the official numeric Company ID and lock search results to active employees.
-* **Strict Current-Role Scoring**: Evaluates title keywords strictly against `headline` and `Current:` lines—never `Past:` lines or `mutual connection` footers.
+## Classic Company-Only Search & Local Sorting
+* **Zero Role Keywords in LinkedIn Search**: Never passes role keywords (`recruiter`, `PM`, etc.) into LinkedIn's search bar—which avoids triggering LinkedIn's new AI semantic search.
+* **Classic Filter Mode (`COMPANY_PAGE_CANNED_SEARCH` / `CLUSTER_EXPANSION`)**: Resolves the company's official `currentCompany` filter from `/company/<slug>/` (`https://www.linkedin.com/search/results/people/?currentCompany=...&origin=COMPANY_PAGE_CANNED_SEARCH`) or falls back to `https://www.linkedin.com/search/results/people/?keywords=<Company>&origin=CLUSTER_EXPANSION`.
+* **Full Employee Dump + Local Smart Sort**: Walks through the company's employee pages (`page=1..100` until the `Next` button ends), dumps all employees to `/tmp/<company>_employees_raw.json`, sorts and prioritizes all of them locally by title seniority, and atomically writes the sorted TSV to `~/.linkedscript/<company>_employees.txt`.
 * **Rescan Status Preservation**: Preserves existing `CONNECTED`, `ALREADY_CONTACT`, `SKIPPED_EMAIL`, and `SKIPPED_NO_CONNECT` statuses when `--rescan` is run.
-* **Humanized Anti-Bot Pagination**: Randomized dwell times, variable scroll steps, and automatic 10–16s breathers every 15 pages.
