@@ -206,8 +206,13 @@ def save_employees_to_txt(filepath: str, candidates: List[Dict[str, Any]]):
             name = c.get("name", "Unknown").replace("\t", " ").replace("\n", " ").strip()
             url = normalize_profile_url(c.get("url", "").strip())
             headline = c.get("headline", "").replace("\t", " ").replace("\n", " ").strip()
+            loc = c.get("location", "").replace("\t", " ").replace("\n", " ").strip()
+            if loc and loc.lower() not in headline.lower():
+                display_headline = f"{headline} | {loc}"
+            else:
+                display_headline = headline
             status = c.get("status", "PENDING").strip()
-            f.write(f"{name}\t{url}\t{headline}\t{status}\n")
+            f.write(f"{name}\t{url}\t{display_headline}\t{status}\n")
 
 
 def update_candidate_status_in_cache(company_name: str, candidate_url: str, new_status: str):
@@ -634,17 +639,69 @@ def is_former_affiliation(text: str, company_lower: str) -> bool:
     return False
 
 
+def get_location_boost(location: str = "", headline: str = "", full_text: str = "") -> Tuple[int, str]:
+    """
+    Sub-tier location helper (0 - 15 points):
+    Prioritizes candidates geographically WITHOUT breaking tier boundaries.
+    Because adjacent tiers are separated by at least 60 points, a maximum +15 boost
+    acts purely as an intra-tier tie-breaker:
+      - Vancouver / BC (Lower Mainland): +15 points
+      - Canada (other provinces: Ontario/Toronto, Quebec/Montreal, etc.): +10 points
+      - United States (US / Silicon Valley / Seattle / NYC, etc.): +5 points
+      - Other / Global / Unknown: +0 points
+    """
+    combined = f"{location} {headline} {full_text}".lower()
+    loc_only = location.lower()
+
+    # 1. Vancouver / British Columbia (Lower Mainland, Victoria, etc.)
+    vancouver_pat = (
+        r"\b(?:vancouver|greater\s+vancouver|metro\s+vancouver|burnaby|richmond|surrey|"
+        r"coquitlam|delta|langley|north\s+vancouver|west\s+vancouver|victoria|kelowna|whistler|british\s+columbia)\b"
+    )
+    if re.search(vancouver_pat, combined):
+        return 15, "Vancouver / BC"
+    if re.search(r"\b(?:bc|b\.c\.)\b", loc_only) or re.search(r"(?:,\s*|\|\s*|\bat\s+)(?:bc|b\.c\.)\b", combined):
+        return 15, "Vancouver / BC"
+
+    # 2. Rest of Canada
+    canada_pat = (
+        r"\b(?:canada|ontario|quebec|alberta|manitoba|saskatchewan|nova\s+scotia|new\s+brunswick|newfoundland|"
+        r"toronto|greater\s+toronto|gta|montreal|ottawa|calgary|edmonton|waterloo|kitchener|mississauga|winnipeg|halifax|quebec\s+city)\b"
+    )
+    if re.search(canada_pat, combined):
+        return 10, "Canada"
+    if re.search(r"\b(?:on|qc|ab|mb|sk|ns|nb|nl)\b", loc_only) or re.search(r"(?:,\s*|\|\s*)(?:on|qc|ab|mb|sk|ns|nb|nl)\b", combined):
+        return 10, "Canada"
+
+    # 3. United States
+    us_pat = (
+        r"\b(?:united\s+states|usa|u\.s\.a?|u\.s\.|california|washington|new\s+york|texas|massachusetts|colorado|"
+        r"illinois|georgia|florida|north\s+carolina|oregon|utah|virginia|pennsylvania|ohio|michigan|arizona|minnesota|"
+        r"san\s+francisco|bay\s+area|silicon\s+valley|seattle|bellevue|redmond|los\s+angeles|san\s+diego|san\s+jose|"
+        r"austin|nyc|chicago|boston|cambridge|denver|boulder|atlanta|miami|portland|salt\s+lake\s+city|dallas|houston|raleigh|durham)\b"
+    )
+    if re.search(us_pat, combined):
+        return 5, "United States"
+    if re.search(r"\b(?:ca|wa|ny|tx|ma|co|il|ga|fl|nc|or|ut|va|pa|oh|mi|az|mn|nj|ct|md)\b", loc_only) or re.search(r"(?:,\s*|\|\s*)(?:ca|wa|ny|tx|ma|co|il|ga|fl|nc|or|ut|va|pa|oh|mi|az|mn|nj|ct|md)\b", combined):
+        return 5, "United States"
+
+    return 0, ""
+
+
 def calculate_smart_score(
     name: str,
     headline: str,
     full_text: str,
     target_company: str,
-    enforced_company_facet: bool = False
+    enforced_company_facet: bool = False,
+    location: str = ""
 ) -> Tuple[bool, int, str]:
     """
     Smart seniority scoring engine:
     - Evaluates company employment strictly on Current role & Headline (rejects Past-only, Former/Ex-, or 'at OtherCompany' profiles).
     - Evaluates title seniority strictly on Headline + Current role line (never Past jobs or Mutual Connections).
+    - Applies intra-tier location priority: Vancouver/BC (+15) > Canada (+10) > US (+5) > Other (+0).
+      Because tier steps are at least 60 points, location never crosses tier boundaries (e.g. senior Germany recruiter beats Vancouver dev).
     """
     combined_all = f"{name} {headline} {full_text}".lower()
     hl_lower = headline.lower()
@@ -717,10 +774,12 @@ def calculate_smart_score(
     # 3. Build clean active_role_text for scoring (Headline + Current line ONLY, excluding Past & Mutual Connections)
     active_role_text = f"{hl_lower} {current_str}"
 
+    base_score = 200
+    tier_name = "Employee"
+
     # ==========================================================================
     # TIER 1: TALENT & RECRUITING (Smart Seniority Breakdown)
     # ==========================================================================
-    # 1A. Executive Talent Leaders (Score: 2000)
     if has_any(active_role_text, [
         "chief people", "cpo", "vp people", "vp, people", "vp of people", "vp talent", "vp of talent",
         "vp hr", "vp of hr", "vp, hr", "vp human resources",
@@ -730,119 +789,128 @@ def calculate_smart_score(
         "director of talent acquisition", "director, head of hr", "director of hr", "director of people",
         "global head of talent"
     ]):
-        return True, 2000, "Executive Talent Leader"
+        base_score = 2000
+        tier_name = "Executive Talent Leader"
 
-    # 1B. Lead, Principal & Manager of Recruiting (Score: 1750)
-    if has_any(active_role_text, [
+    elif has_any(active_role_text, [
         "recruiting manager", "recruitment manager", "talent acquisition manager", "ta manager",
         "manager, talent acquisition", "manager, recruiting", "recruiting leader", "recruitment leader",
         "talent leader", "talent acquisition leader", "lead recruiter", "principal recruiter",
         "staff recruiter", "talent acquisition lead", "lead technical recruiter",
         "principal technical recruiter", "recruiting lead", "lead talent partner"
     ]):
-        return True, 1750, "Lead / Manager Recruiter"
+        base_score = 1750
+        tier_name = "Lead / Manager Recruiter"
 
-    # 1C. Senior Technical & Senior Recruiters (Score: 1600)
-    if has_any(active_role_text, [
+    elif has_any(active_role_text, [
         "senior technical recruiter", "sr. technical recruiter", "sr technical recruiter",
         "senior recruiter", "sr. recruiter", "sr recruiter", "senior talent partner",
         "senior talent acquisition", "sr. talent acquisition", "sr talent acquisition",
         "senior engineering recruiter", "senior r&d recruiter"
     ]):
-        return True, 1600, "Senior Technical Recruiter"
+        base_score = 1600
+        tier_name = "Senior Technical Recruiter"
 
-    # 1D. Technical Recruiters & Recruiters (Score: 1400)
-    if has_any(active_role_text, [
+    elif has_any(active_role_text, [
         "technical recruiter", "engineering recruiter", "r&d recruiter", "recruiter",
         "recruitment", "recruiting", "talent acquisition partner",
         "talent acquisition specialist", "talent acquisition", "talent partner", "recruiting partner"
     ]):
-        return True, 1400, "Technical Recruiter"
+        base_score = 1400
+        tier_name = "Technical Recruiter"
 
-    # 1E. Sourcers & People Operations / HR (Score: 1250)
-    if has_any(active_role_text, [
+    elif has_any(active_role_text, [
         "lead sourcer", "senior sourcer", "technical sourcer", "talent sourcer", "sourcer",
         "people operations", "people partner", "hr business partner", "hrbp", "human resources",
         "hr manager", "people experience", "talent operations"
     ]) or has_word(active_role_text, "hr") or (has_word(active_role_text, "talent") and f"@{co_lower}" in active_role_text.replace(" ", "")):
-        return True, 1250, "Sourcer / People Partner"
+        base_score = 1250
+        tier_name = "Sourcer / People Partner"
 
     # ==========================================================================
     # TIER 2: EXECUTIVE LEADERSHIP & PRODUCT MANAGEMENT
     # ==========================================================================
-    # 2A. C-Level & Founders (Score: 1150)
-    if has_any(active_role_text, [
+    elif has_any(active_role_text, [
         "chief executive", "ceo", "chief technology", "cto", "chief operating", "coo",
         "chief product officer", "co-founder", "cofounder", "founder"
     ]):
-        return True, 1150, "Founder / CEO / CTO"
+        base_score = 1150
+        tier_name = "Founder / CEO / CTO"
 
-    # 2B. Product Executives (Score: 1050)
-    if has_any(active_role_text, [
+    elif has_any(active_role_text, [
         "vp of product", "vp, product", "vp product", "vice president of product", "head of product",
         "director of product", "director, product", "director of product management"
     ]):
-        return True, 1050, "Product Executive"
+        base_score = 1050
+        tier_name = "Product Executive"
 
-    # 2C. Senior & Lead Product Managers (Score: 950)
-    if has_any(active_role_text, [
+    elif has_any(active_role_text, [
         "principal product manager", "lead product manager", "group product manager",
         "staff product manager", "senior product manager", "sr. product manager",
         "sr product manager", "lead technical product manager", "senior technical product manager"
     ]):
-        return True, 950, "Senior / Lead Product Manager"
+        base_score = 950
+        tier_name = "Senior / Lead Product Manager"
 
-    # 2D. Product Managers (Score: 850)
-    if has_any(active_role_text, [
+    elif has_any(active_role_text, [
         "product manager", "technical product manager", "product lead", "associate product manager"
     ]) or has_word(active_role_text, "pm"):
-        return True, 850, "Product Manager"
+        base_score = 850
+        tier_name = "Product Manager"
 
     # ==========================================================================
     # TIER 3: ENGINEERING MANAGEMENT, ARCHITECTS & SENIOR TECH
     # ==========================================================================
-    # 3A. Engineering Directors & VPs (Score: 780)
-    if has_any(active_role_text, [
+    elif has_any(active_role_text, [
         "vp of engineering", "vp, engineering", "vp engineering", "vice president of engineering",
         "head of engineering", "director of engineering", "director, engineering", "director of software engineering"
     ]):
-        return True, 780, "Engineering Director / VP"
+        base_score = 780
+        tier_name = "Engineering Director / VP"
 
-    # 3B. Engineering Managers (Score: 720)
-    if has_any(active_role_text, [
+    elif has_any(active_role_text, [
         "senior engineering manager", "sr. engineering manager", "engineering manager",
         "software engineering manager", "dev manager", "development manager",
         "software development manager", "engineering lead", "tech lead manager"
     ]) or has_word(active_role_text, "em"):
-        return True, 720, "Engineering Manager"
+        base_score = 720
+        tier_name = "Engineering Manager"
 
-    # 3C. Architects & Staff/Principal Engineers (Score: 650)
-    if has_any(active_role_text, [
+    elif has_any(active_role_text, [
         "chief architect", "principal architect", "software architect", "solutions architect",
         "enterprise architect", "systems architect", "architect", "distinguished engineer",
         "fellow", "staff engineer", "staff software engineer", "staff developer",
         "principal engineer", "principal software engineer", "principal developer"
     ]):
-        return True, 650, "Architect / Staff Engineer"
+        base_score = 650
+        tier_name = "Architect / Staff Engineer"
 
-    # 3D. Senior Software Engineers (Score: 580)
-    if has_any(active_role_text, [
+    elif has_any(active_role_text, [
         "senior software engineer", "sr. software engineer", "sr software engineer",
         "senior developer", "sr. developer", "sr developer", "senior engineer",
         "sr. engineer", "sr engineer", "lead developer", "lead engineer", "lead software engineer"
     ]):
-        return True, 580, "Senior Engineer"
+        base_score = 580
+        tier_name = "Senior Engineer"
 
-    # 3E. Software Engineers (Score: 450)
-    if has_any(active_role_text, [
+    elif has_any(active_role_text, [
         "software engineer", "software developer", "developer", "backend engineer",
         "frontend engineer", "full stack", "fullstack", "systems engineer", "ml engineer",
         "machine learning engineer", "data engineer", "security engineer", "devops engineer"
     ]):
-        return True, 450, "Software Engineer"
+        base_score = 450
+        tier_name = "Software Engineer"
 
-    # Tier 4: Other verified company employees
-    return True, 200, "Employee"
+    else:
+        base_score = 200
+        tier_name = "Employee"
+
+    # Intra-tier location booster (Vancouver/BC: +15, Canada: +10, US: +5, Global: +0)
+    loc_boost, loc_label = get_location_boost(location, headline, full_text)
+    total_score = base_score + loc_boost
+    display_tier = f"{tier_name} ({loc_label})" if loc_label else tier_name
+
+    return True, total_score, display_tier
 
 
 async def resolve_company_facet(cdp: ResilientCDPClient, company_name: str) -> Optional[str]:
@@ -1089,7 +1157,8 @@ async def scan_all_employees_to_cache(
                     card.get("headline", ""),
                     card.get("full", ""),
                     company_name,
-                    enforced_company_facet=has_facet
+                    enforced_company_facet=has_facet,
+                    location=card.get("location", "")
                 )
 
                 if not is_valid or score <= 0:
@@ -1108,6 +1177,7 @@ async def scan_all_employees_to_cache(
                 card["score"] = score
                 card["tier"] = tier_name
                 card["status"] = initial_status
+                card["location"] = card.get("location", "")
 
                 all_scanned_map[u_key] = card
                 new_on_page += 1
@@ -1608,10 +1678,44 @@ async def connect_top_candidates_from_cache(cdp: ResilientCDPClient, company_nam
 # SECTION 4: UNIFIED ORCHESTRATOR
 # ==============================================================================
 
+def resort_cache_file(company_name: str):
+    """Re-scores and re-sorts an existing cache file locally using the tier-safe location booster without needing browser/CDP."""
+    cache_path = get_cache_filepath(company_name)
+    candidates = load_cached_employees(company_name)
+    if not candidates:
+        print(f"[{RED}ERROR{RESET}] No cache file found to re-sort: {cache_path}")
+        sys.exit(1)
+
+    print(f"[*] Re-sorting {len(candidates)} cached employees for [{company_name}] using tier-safe location booster...")
+    for c in candidates:
+        hl_parts = [p.strip() for p in c.get("headline", "").split("|")]
+        raw_hl = hl_parts[0] if hl_parts else c.get("headline", "")
+        raw_loc = hl_parts[1] if len(hl_parts) > 1 else ""
+        full_text = c.get("headline", "")
+        is_valid, score, tier_name = calculate_smart_score(
+            c.get("name", ""),
+            raw_hl,
+            full_text,
+            company_name,
+            enforced_company_facet=True,
+            location=raw_loc
+        )
+        c["score"] = score
+        c["tier"] = tier_name
+
+    candidates.sort(key=lambda x: x["score"], reverse=True)
+    save_employees_to_txt(cache_path, candidates)
+    print(f"[{GREEN}OK{RESET}] Re-sorted file saved to {cache_path}\n")
+    print("Top 15 candidates after location-prioritized re-sort:")
+    for i, c in enumerate(candidates[:15], 1):
+        print(f"  {i}. [{c.get('tier', 'Unknown')} | Score {c.get('score', 0)} | {c.get('status', 'PENDING')}] {c.get('name')} — {c.get('headline', '')[:65]}")
+
+
 def parse_args():
     company = None
     count = 10
     force_rescan = False
+    do_resort = False
 
     args = sys.argv[1:]
     i = 0
@@ -1628,6 +1732,9 @@ def parse_args():
         elif arg in ["--rescan", "-r", "--fresh"]:
             force_rescan = True
             i += 1
+        elif arg in ["--resort", "--sort"]:
+            do_resort = True
+            i += 1
         else:
             positional.append(arg)
             i += 1
@@ -1643,19 +1750,24 @@ def parse_args():
     if not company:
         print(f"\n{BOLD}{RED}[ERROR] Missing company name argument.{RESET}")
         print(f"\n{BOLD}Usage:{RESET}")
-        print("  python3 linkedin-connector.py <company_name> <number_of_connections> [--rescan]")
+        print("  python3 linkedin-connector.py <company_name> <number_of_connections> [--rescan] [--resort]")
         print("  python3 linkedin-connector.py --company <company_name> --count <number_of_connections>")
         print(f"\n{BOLD}Examples:{RESET}")
         print('  python3 linkedin-connector.py "Shopify" 5')
+        print('  python3 linkedin-connector.py "Shopify" --resort')
         print('  python3 linkedin-connector.py "Mozilla" 10 --rescan\n')
         sys.exit(1)
 
-    return company, count, force_rescan
+    return company, count, force_rescan, do_resort
 
 
 async def main_unified():
-    company_name, connection_count, force_rescan = parse_args()
+    company_name, connection_count, force_rescan, do_resort = parse_args()
     cache_path = get_cache_filepath(company_name)
+
+    if do_resort:
+        resort_cache_file(company_name)
+        return
 
     print(f"\n{BOLD}{BLUE}======================================================{RESET}")
     print(f"{BOLD}{BLUE}       LinkedIn Automation AI - Unified Engine         {RESET}")
