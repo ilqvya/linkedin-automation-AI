@@ -1,35 +1,23 @@
 ---
 name: linkedin-verified-connector
-description: Automated double-verified LinkedIn invitation sender with anti-bot randomized timing and sent-list verification.
+description: Double-verified connection loop reading from and updating ~/.linkedscript/<company>_employees.txt live.
 ---
 
-# Module 3: Double-Verified Auto-Connector
+# Module 3: Double-Verified Auto-Connector from Persistent Cache
 
-This module takes a list of pre-scanned and ranked candidates, sends connection invitations without notes, verifies that each invite landed in LinkedIn's Sent Invitations dashboard, and spaces requests out with human-like randomized delays.
+This module reads `~/.linkedscript/<company_name>_employees.txt`, connects to top candidates whose status is `PENDING`, and writes status updates directly to the 4th column of the cache file in real time.
 
-## Operating Rules
+## 4th Column Status Lifecycle
 
-1. **Mandatory Double-Verification**:
-   - Immediately after sending an invite, navigates to `https://www.linkedin.com/mynetwork/invitation-manager/sent/`.
-   - Confirms the candidate's name appears in the sent dashboard.
-   - If not verified, logs a critical error and aborts immediately.
-2. **Anti-Bot Cadence**:
-   - Delay between connections: **1 minute (60s) base + 1 to 2 minutes random timeout**, calculated with millisecond precision (e.g. `147.283s`).
-   - Countdown timer displayed in terminal logs.
-3. **Email Challenge Handling**:
-   - If a member's privacy settings require entering an email address, the script automatically logs and skips the profile.
-4. **Zero-Note Rule**:
-   - Always sends plain connection requests ("Send without a note").
-5. **Weekly Limit Guard**:
-   - Detects LinkedIn weekly limit notices and halts immediately to preserve account safety.
+* **`PENDING`**: Candidate is queued for invitation.
+* **`CONNECTED`**: Invite sent and double-verified in Sent Invitations dashboard.
+* **`ALREADY_CONTACT`**: Candidate is already in your contacts (skipped without advancing quota).
+* **`SKIPPED_EMAIL`**: Candidate requires private email address (skipped without advancing quota).
 
-## Standalone Usage
+## Rules & Safeguards
 
-```bash
-python3 3_connector/connector.py <candidates_json_file> [count]
-```
-
-### Example:
-```bash
-python3 3_connector/connector.py data/candidates_shopify.json 15
-```
+1. **Sent Dashboard Verification**: Navigates to `/mynetwork/invitation-manager/sent/` after each invite. Aborts immediately if not verified.
+2. **Anti-Bot Cadence**: 1 minute (60s) base + 1 to 2 minutes random timeout with millisecond precision (`round(60.0 + random.uniform(60.0, 120.0), 3)`).
+3. **No Notes**: Plain connection requests only ("Send without a note").
+4. **Auto-Dismiss Email Gates**: Closes email modal and skips candidate.
+5. **Atomic Cache Updates**: Writes changes back to `~/.linkedscript/<company>_employees.txt` after each candidate.

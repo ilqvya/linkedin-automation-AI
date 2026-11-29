@@ -3,13 +3,17 @@
 LinkedIn Automation AI - Unified All-in-One Engine
 Combines:
   1. Isolated Debug Browser (Brave + CDP on Port 9222 + Single Window Safeguard)
-  2. Company Employee Scanner & Priority Ranker (Recruiters > PMs/Execs > Devs)
+  2. Full Company Employee Scanner & Smart Seniority Ranker (Cached in ~/.linkedscript/)
   3. Double-Verified Auto-Connector (1m + 1-2m ms jitter + Sent List Verification)
+
+File Format: ~/.linkedscript/<company_name>_employees.txt
+  Columns (Tab-Separated): Full Name \t LinkedIn URL \t Title \t Status
+  Status values: PENDING, CONNECTED, ALREADY_CONTACT, SKIPPED_EMAIL
 
 Usage:
   python3 run.py <company_name> <number_of_connections>
-  python3 run.py "Mozilla" 10
-  python3 run.py --company "Shopify" --count 25
+  python3 run.py "Shopify" 5
+  python3 run.py --company "Shopify" --count 10 [--rescan]
 """
 
 import os
@@ -22,6 +26,7 @@ import urllib.parse
 import urllib.request
 import asyncio
 import re
+import shutil
 from datetime import datetime
 from typing import Optional, Dict, Any, List, Tuple
 
@@ -38,8 +43,12 @@ PROFILE_DIR = os.path.expanduser("~/.linkedin-automation-brave-profile")
 CDP_PORT = 9222
 CDP_BASE_URL = f"http://127.0.0.1:{CDP_PORT}"
 
+CACHE_DIR = os.path.expanduser("~/.linkedscript")
+os.makedirs(CACHE_DIR, exist_ok=True)
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE_DIR, "data")
+os.makedirs(DATA_DIR, exist_ok=True)
 STATE_FILE = os.path.join(DATA_DIR, "connect_state.json")
 LOG_FILE = os.path.join(DATA_DIR, "automation.log")
 
@@ -59,28 +68,107 @@ def log(msg: str):
     print(formatted)
     sys.stdout.flush()
     try:
-        os.makedirs(DATA_DIR, exist_ok=True)
         with open(LOG_FILE, "a") as f:
             f.write(formatted + "\n")
     except Exception:
         pass
 
 
-def load_state() -> Dict[str, Any]:
-    if os.path.exists(STATE_FILE):
-        try:
-            with open(STATE_FILE, "r") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {"connected": [], "skipped": [], "last_run": None}
+def get_company_slug(company_name: str) -> str:
+    return re.sub(r'[^a-zA-Z0-9_-]', '_', company_name.lower().strip())
 
 
-def save_state(state: Dict[str, Any]):
-    state["last_run"] = datetime.now().isoformat()
-    os.makedirs(DATA_DIR, exist_ok=True)
-    with open(STATE_FILE, "w") as f:
-        json.dump(state, f, indent=2)
+def get_cache_filepath(company_name: str) -> str:
+    slug = get_company_slug(company_name)
+    return os.path.join(CACHE_DIR, f"{slug}_employees.txt")
+
+
+# ==============================================================================
+# TXT CACHE FILE MANAGEMENT (~/.linkedscript/<company>_employees.txt)
+# Format: Name \t URL \t Headline \t Status
+# ==============================================================================
+
+def load_cached_employees(company_name: str) -> List[Dict[str, Any]]:
+    cache_path = get_cache_filepath(company_name)
+    if not os.path.exists(cache_path):
+        return []
+
+    candidates = []
+    try:
+        with open(cache_path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                parts = line.split("\t")
+                if len(parts) >= 3:
+                    name = parts[0].strip()
+                    url = parts[1].strip()
+                    headline = parts[2].strip()
+                    status = parts[3].strip() if len(parts) >= 4 else "PENDING"
+                    candidates.append({
+                        "name": name,
+                        "url": url,
+                        "headline": headline,
+                        "status": status,
+                        "target_company": company_name
+                    })
+    except Exception as e:
+        log(f"[-] Could not read cache file {cache_path}: {e}")
+        return []
+
+    return candidates
+
+
+def save_employees_to_txt(filepath: str, candidates: List[Dict[str, Any]]):
+    """Writes candidates to clean tab-separated text file."""
+    os.makedirs(os.path.dirname(os.path.abspath(filepath)), exist_ok=True)
+    with open(filepath, "w", encoding="utf-8") as f:
+        f.write("# Full Name\tLinkedIn URL\tHeadline\tStatus\n")
+        for c in candidates:
+            name = c.get("name", "Unknown").replace("\t", " ").replace("\n", " ").strip()
+            url = c.get("url", "").strip()
+            headline = c.get("headline", "").replace("\t", " ").replace("\n", " ").strip()
+            status = c.get("status", "PENDING").strip()
+            f.write(f"{name}\t{url}\t{headline}\t{status}\n")
+
+
+def update_candidate_status_in_cache(company_name: str, candidate_url: str, new_status: str):
+    """Updates candidate status in the persistent txt cache file in ~/.linkedscript/."""
+    cache_path = get_cache_filepath(company_name)
+    if not os.path.exists(cache_path):
+        return
+
+    clean_target = candidate_url.rstrip("/").split("?")[0]
+    updated_lines = []
+
+    try:
+        with open(cache_path, "r", encoding="utf-8") as f:
+            for line in f:
+                raw = line.strip()
+                if not raw or raw.startswith("#"):
+                    updated_lines.append(line)
+                    continue
+
+                parts = raw.split("\t")
+                if len(parts) >= 3:
+                    name = parts[0].strip()
+                    url = parts[1].strip()
+                    headline = parts[2].strip()
+                    clean_u = url.rstrip("/").split("?")[0]
+
+                    if clean_u == clean_target:
+                        updated_lines.append(f"{name}\t{url}\t{headline}\t{new_status}\n")
+                    else:
+                        updated_lines.append(line if line.endswith("\n") else line + "\n")
+                else:
+                    updated_lines.append(line if line.endswith("\n") else line + "\n")
+
+        with open(cache_path, "w", encoding="utf-8") as f:
+            f.writelines(updated_lines)
+
+    except Exception as e:
+        log(f"[-] Error updating status in cache file {cache_path}: {e}")
 
 
 # ==============================================================================
@@ -88,7 +176,6 @@ def save_state(state: Dict[str, Any]):
 # ==============================================================================
 
 def check_brave_installed() -> bool:
-    """Verifies that Brave Browser binary exists."""
     if os.path.exists(BRAVE_APP_PATH):
         print(f"[{GREEN}OK{RESET}] Brave Browser found at {BRAVE_APP_PATH}")
         return True
@@ -97,12 +184,10 @@ def check_brave_installed() -> bool:
     print(f"Brave binary was not found at: {BRAVE_APP_PATH}\n")
     print(f"{BOLD}To install Brave Browser, run the following command in terminal:{RESET}")
     print(f"  {CYAN}brew install --cask brave-browser{RESET}\n")
-    print("Or download and install it manually from: https://brave.com/download/\n")
     return False
 
 
 def is_cdp_available() -> bool:
-    """Checks if CDP endpoint responds."""
     try:
         url = f"{CDP_BASE_URL}/json/version"
         req = urllib.request.Request(url)
@@ -114,7 +199,6 @@ def is_cdp_available() -> bool:
 
 
 def get_page_tabs() -> list:
-    """Gets only 'page' type targets from CDP."""
     try:
         url = f"{CDP_BASE_URL}/json"
         req = urllib.request.Request(url)
@@ -126,14 +210,13 @@ def get_page_tabs() -> list:
 
 
 def kill_existing_brave():
-    """Cleanly terminates existing Brave automation browser process to free port/profile."""
     log("[*] Terminating existing Brave processes associated with automation...")
     try:
         out = subprocess.check_output(["lsof", "-t", "-i", f":{CDP_PORT}"], stderr=subprocess.DEVNULL).decode()
         for pid in out.split():
             if pid.strip():
                 try:
-                    os.kill(int(pid.strip()), 15)  # SIGTERM
+                    os.kill(int(pid.strip()), 15)
                 except Exception:
                     pass
     except Exception:
@@ -155,7 +238,7 @@ def kill_existing_brave():
             for pid in out.split():
                 if pid.strip():
                     try:
-                        os.kill(int(pid.strip()), 9)  # SIGKILL
+                        os.kill(int(pid.strip()), 9)
                     except Exception:
                         pass
         except Exception:
@@ -164,7 +247,6 @@ def kill_existing_brave():
 
 
 def close_tab(tab_id: str) -> bool:
-    """Closes a specific tab via CDP endpoint."""
     try:
         url = f"{CDP_BASE_URL}/json/close/{tab_id}"
         req = urllib.request.Request(url)
@@ -175,10 +257,6 @@ def close_tab(tab_id: str) -> bool:
 
 
 def enforce_single_tab(preferred_url_contains: str = "linkedin.com") -> Optional[Dict[str, Any]]:
-    """
-    Safeguard: Guarantees strictly ONE window and ONE tab is open.
-    Closes all extra tabs. If extra tabs cannot be pruned, restarts Brave.
-    """
     page_tabs = get_page_tabs()
     if not page_tabs:
         return None
@@ -213,7 +291,6 @@ def enforce_single_tab(preferred_url_contains: str = "linkedin.com") -> Optional
 
 
 def launch_brave():
-    """Launches Brave with debugging flags and isolated profile, enforcing a 100% clean single-window run."""
     if is_cdp_available():
         log("[*] Clean Run Safeguard: Existing browser process detected on port 9222.")
         log("[*] Terminating existing session to guarantee a fresh, single-window run...")
@@ -270,7 +347,6 @@ def is_ws_alive(ws) -> bool:
 
 
 class ResilientCDPClient:
-    """CDP Client that automatically reconnects if tabs redirect or refresh."""
     def __init__(self):
         self.ws = None
         self._msg_id = 0
@@ -340,7 +416,6 @@ class ResilientCDPClient:
 
 
 async def check_and_verify_login(cdp: ResilientCDPClient) -> bool:
-    """Verifies that the LinkedIn user is actively logged in."""
     log("[*] Checking LinkedIn authentication status...")
     try:
         current_url = await cdp.eval("window.location.href")
@@ -391,11 +466,11 @@ async def check_and_verify_login(cdp: ResilientCDPClient) -> bool:
 
 
 # ==============================================================================
-# SECTION 2: COMPANY EMPLOYEE SCANNER & RANKER
+# SECTION 2: SMART SENIORITY RANKER & FULL EMPLOYEE SCANNER
 # ==============================================================================
 
 def has_word(text: str, word: str) -> bool:
-    """Checks if exact word or phrase exists with word boundaries."""
+    """Checks exact word or phrase with word boundaries."""
     return bool(re.search(r'\b' + re.escape(word) + r'\b', text, re.IGNORECASE))
 
 
@@ -406,17 +481,18 @@ def has_any(text: str, words: List[str]) -> bool:
     return False
 
 
-def calculate_candidate_score(name: str, headline: str, full_text: str, target_company: str) -> Tuple[bool, int, str]:
+def calculate_smart_score(name: str, headline: str, full_text: str, target_company: str) -> Tuple[bool, int, str]:
     """
-    Ranks candidates strictly by priority:
-    1. Recruiters & HR (Score 1000 - 1300)
-    2. Executive & Product (Score 800 - 990)
-    3. Eng Leadership, Architects, Senior Devs (Score 500 - 790)
-    4. Other employees (Score 200)
+    Smart seniority scoring engine:
+    1. Talent Acquisition & Recruiting (Head/VP > Lead/Staff > Senior > Tech/Recruiter > Sourcer/HR)
+    2. Executive Leadership & Product (Founder/CEO/CTO > VP Product > Director > Lead PM > PM)
+    3. Engineering Management, Architects & Senior Tech (VP Eng > EM > Architect > Staff Dev > Senior Dev)
+    4. Other employees
     """
     combined = f"{name} {headline} {full_text}".lower()
     co_lower = target_company.lower()
 
+    # Hard negatives
     if "openvpn" in combined or "open vpn" in combined:
         return False, 0, "Excluded (OpenVPN)"
     if any(k in combined for k in ["voiceover", "voice talent", "student", "intern", "campus ambassador", "volunteer"]):
@@ -424,6 +500,7 @@ def calculate_candidate_score(name: str, headline: str, full_text: str, target_c
     if any(k in combined for k in [f"ex-{co_lower}", f"former {co_lower}", f"alum: {co_lower}", f"alumni: {co_lower}"]):
         return False, 0, "Excluded (Alumni/Former)"
 
+    # Verify company connection
     is_at_company = False
     lines = [l.strip().lower() for l in full_text.split('\n') if l.strip()]
     for line in lines:
@@ -436,43 +513,72 @@ def calculate_candidate_score(name: str, headline: str, full_text: str, target_c
     if not is_at_company and co_lower not in combined:
         return False, 0, "Excluded (Not currently at company)"
 
-    # Tier 1: Recruiters & HR (Top Priority)
-    if has_any(combined, ["chief people", "cpo", "vp people", "vp, people", "vp talent", "head of talent", "head of recruiting", "director of talent", "director of recruiting"]):
-        return True, 1300, "HR/Recruiting Executive"
-    if has_any(combined, ["lead recruiter", "principal recruiter", "lead talent", "principal talent"]):
-        return True, 1200, "Lead Recruiter"
-    if has_any(combined, ["senior technical recruiter", "sr. technical recruiter", "sr technical recruiter", "senior recruiter", "sr. recruiter", "sr recruiter", "senior talent"]):
-        return True, 1100, "Senior Recruiter"
-    if has_any(combined, ["technical recruiter", "recruiter", "talent acquisition", "talent partner", "talent specialist"]):
-        return True, 1050, "Technical Recruiter"
-    if has_any(combined, ["talent sourcer", "sourcer", "people operations", "people partner", "hr business partner", "hrbp", "human resources"]) or has_word(combined, "hr"):
-        return True, 1000, "Sourcer / HR"
+    # ==========================================================================
+    # TIER 1: TALENT & RECRUITING (Smart Seniority Breakdown)
+    # ==========================================================================
+    # 1A. Executive Talent Leaders (Score: 2000 - 1800)
+    if has_any(combined, ["chief people", "cpo", "vp people", "vp, people", "vp talent", "head of talent", "head of recruiting", "head of talent acquisition", "director of talent", "director of recruiting", "director, talent acquisition", "director of talent acquisition", "global head of talent"]):
+        return True, 2000, "Executive Talent Leader"
 
-    # Tier 2: Executive & Product (Second Priority)
-    if has_any(combined, ["chief executive", "ceo", "chief technology", "cto", "co-founder", "founder"]):
-        return True, 990, "CEO / CTO / Founder"
-    if has_any(combined, ["vp of product", "vp product", "head of product", "director of product", "director, product"]):
-        return True, 920, "Product Executive"
-    if has_any(combined, ["principal product manager", "lead product manager", "group product manager"]):
-        return True, 870, "Lead / Principal PM"
-    if has_any(combined, ["senior product manager", "sr. product manager", "sr product manager", "product manager", "technical product manager"]) or has_word(combined, "pm"):
-        return True, 820, "Product Manager"
+    # 1B. Lead & Staff Recruiters (Score: 1790 - 1650)
+    if has_any(combined, ["lead recruiter", "principal recruiter", "staff recruiter", "talent acquisition lead", "lead technical recruiter", "principal technical recruiter", "recruiting lead"]):
+        return True, 1750, "Lead / Principal Recruiter"
 
-    # Tier 3: Engineering Management & Senior ICs (Third Priority)
+    # 1C. Senior Technical & Senior Recruiters (Score: 1640 - 1500)
+    if has_any(combined, ["senior technical recruiter", "sr. technical recruiter", "sr technical recruiter", "senior recruiter", "sr. recruiter", "sr recruiter", "senior talent partner", "senior talent acquisition", "sr talent acquisition"]):
+        return True, 1600, "Senior Technical Recruiter"
+
+    # 1D. Technical Recruiters & Recruiters (Score: 1490 - 1350)
+    if has_any(combined, ["technical recruiter", "recruiter", "talent acquisition partner", "talent acquisition specialist", "talent acquisition"]):
+        return True, 1400, "Technical Recruiter"
+
+    # 1E. Sourcers & People Operations (Score: 1340 - 1200)
+    if has_any(combined, ["lead sourcer", "senior sourcer", "talent sourcer", "sourcer", "people operations", "people partner", "hr business partner", "hrbp", "people experience"]) or has_word(combined, "hr"):
+        return True, 1250, "Sourcer / People Partner"
+
+    # ==========================================================================
+    # TIER 2: EXECUTIVE LEADERSHIP & PRODUCT MANAGEMENT
+    # ==========================================================================
+    # 2A. C-Level & Founders (Score: 1190 - 1100)
+    if has_any(combined, ["chief executive", "ceo", "chief technology", "cto", "co-founder", "founder", "chief product officer"]):
+        return True, 1150, "Founder / CEO / CTO"
+
+    # 2B. Product Executives (Score: 1090 - 1000)
+    if has_any(combined, ["vp of product", "vp product", "head of product", "director of product", "director, product", "director of product management"]):
+        return True, 1050, "Product Executive"
+
+    # 2C. Senior & Lead Product Managers (Score: 990 - 900)
+    if has_any(combined, ["principal product manager", "lead product manager", "group product manager", "staff product manager", "senior product manager", "sr. product manager", "sr product manager", "lead technical product manager", "senior technical product manager"]):
+        return True, 950, "Senior / Lead Product Manager"
+
+    # 2D. Product Managers (Score: 890 - 800)
+    if has_any(combined, ["product manager", "technical product manager", "associate product manager"]) or has_word(combined, "pm"):
+        return True, 850, "Product Manager"
+
+    # ==========================================================================
+    # TIER 3: ENGINEERING MANAGEMENT, ARCHITECTS & SENIOR TECH
+    # ==========================================================================
+    # 3A. Engineering Directors & VPs (Score: 790 - 730)
     if has_any(combined, ["vp of engineering", "vp, engineering", "vp engineering", "head of engineering", "director of engineering", "director, engineering"]):
         return True, 780, "Engineering Director / VP"
-    if has_any(combined, ["engineering manager", "software engineering manager", "dev manager", "development manager", "engineering lead"]) or has_word(combined, "em"):
-        return True, 740, "Engineering Manager"
-    if has_any(combined, ["chief architect", "principal architect", "software architect", "solutions architect", "enterprise architect", "architect"]):
-        return True, 700, "Architect"
-    if has_any(combined, ["distinguished engineer", "fellow", "staff engineer", "staff software engineer", "principal engineer", "principal software engineer"]):
-        return True, 660, "Staff / Principal Engineer"
-    if has_any(combined, ["senior software engineer", "sr. software engineer", "senior developer", "sr. developer", "senior engineer", "sr engineer", "lead developer", "lead engineer"]):
-        return True, 610, "Senior Engineer"
-    if has_any(combined, ["software engineer", "developer", "backend engineer", "frontend engineer", "full stack"]):
-        return True, 520, "Software Engineer"
 
-    # Tier 4: Other verified employees
+    # 3B. Engineering Managers (Score: 720 - 660)
+    if has_any(combined, ["senior engineering manager", "engineering manager", "software engineering manager", "dev manager", "development manager", "engineering lead", "tech lead manager"]) or has_word(combined, "em"):
+        return True, 720, "Engineering Manager"
+
+    # 3C. Architects & Staff/Principal Engineers (Score: 650 - 600)
+    if has_any(combined, ["chief architect", "principal architect", "software architect", "solutions architect", "enterprise architect", "architect", "distinguished engineer", "fellow", "staff engineer", "staff software engineer", "principal engineer", "principal software engineer"]):
+        return True, 650, "Architect / Staff Engineer"
+
+    # 3D. Senior Software Engineers (Score: 590 - 500)
+    if has_any(combined, ["senior software engineer", "sr. software engineer", "senior developer", "sr. developer", "senior engineer", "sr engineer", "lead developer", "lead engineer"]):
+        return True, 580, "Senior Engineer"
+
+    # 3E. Software Engineers (Score: 490 - 400)
+    if has_any(combined, ["software engineer", "developer", "backend engineer", "frontend engineer", "full stack"]):
+        return True, 450, "Software Engineer"
+
+    # Tier 4: Other verified company employees
     return True, 200, "Employee"
 
 
@@ -514,19 +620,30 @@ async def parse_cards_on_page(cdp: ResilientCDPClient) -> List[Dict[str, str]]:
     return await cdp.eval(js) or []
 
 
-async def scan_and_rank_company(cdp: ResilientCDPClient, company_name: str, min_needed: int) -> List[Dict[str, Any]]:
-    """Scans and ranks employees for a given company."""
-    log(f"\n=======================================================")
-    log(f"Stage 2: Scanning & Ranking Employees at [{company_name}]")
-    log(f"=======================================================")
+async def scan_all_employees_to_cache(cdp: ResilientCDPClient, company_name: str) -> List[Dict[str, Any]]:
+    """
+    Scans all employees for the given company across comprehensive queries and pages.
+    Dumps raw results into /tmp/, sorts them smartly, and atomically stores into ~/.linkedscript/.
+    """
+    slug = get_company_slug(company_name)
+    raw_tmp_path = f"/tmp/{slug}_employees_raw.json"
+    sorted_tmp_path = f"/tmp/{slug}_employees_sorted.txt"
+    final_cache_path = get_cache_filepath(company_name)
 
-    # Discrete high-yield search queries supported by LinkedIn search parser
+    log(f"\n=======================================================")
+    log(f"Stage 2: FULL SCAN of Employees at [{company_name}]")
+    log(f"Paging through all categories until exhausted...")
+    log(f"Temporary workspace: {raw_tmp_path}")
+    log(f"Final persistent destination: {final_cache_path}")
+    log(f"=======================================================\n")
+
     queries = [
-        # Tier 1: Recruiters & HR (Top Priority)
+        # Tier 1: Recruiters & HR (Highest Priority)
         ("Tier 1: Recruiters", f'{company_name} recruiter'),
         ("Tier 1: Talent Acquisition", f'{company_name} "talent acquisition"'),
         ("Tier 1: Technical Recruiters", f'{company_name} "technical recruiter"'),
-        ("Tier 1: Talent Leaders", f'{company_name} "head of talent"'),
+        ("Tier 1: Head of Talent", f'{company_name} "head of talent"'),
+        ("Tier 1: Sourcers & People Ops", f'{company_name} "talent sourcer" OR "people partner"'),
         
         # Tier 2: Product & Executives
         ("Tier 2: Product Managers", f'{company_name} "product manager"'),
@@ -537,21 +654,21 @@ async def scan_and_rank_company(cdp: ResilientCDPClient, company_name: str, min_
         ("Tier 3: Engineering Managers", f'{company_name} "engineering manager"'),
         ("Tier 3: Engineering Directors", f'{company_name} "director of engineering"'),
         ("Tier 3: Architects", f'{company_name} architect'),
-        ("Tier 3: Senior Devs", f'{company_name} "senior software engineer"'),
+        ("Tier 3: Senior Developers", f'{company_name} "senior software engineer"'),
         
-        # Tier 4: General Employees
+        # Tier 4: General Employees (Catch-all)
         ("Tier 4: General Employees", f'{company_name}')
     ]
 
-    candidates_pool = []
-    seen_urls = set()
+    all_scanned_map = {}
+    total_new_found = 0
 
-    for cat_name, q in queries:
-        if len(candidates_pool) >= min_needed * 2:
-            break
+    for cat_label, q in queries:
+        log(f"[*] Scanning Category: [{BOLD}{cat_label}{RESET}] Query: {q}")
+        consecutive_empty_pages = 0
 
-        log(f"[*] Sourcing: [{BOLD}{cat_name}{RESET}] Query: {q}")
-        for page in range(1, 4):
+        # Scan continuously through available pages (up to 20 pages per query)
+        for page in range(1, 21):
             enc_q = urllib.parse.quote(q)
             search_url = f"https://www.linkedin.com/search/results/people/?keywords={enc_q}&origin=GLOBAL_SEARCH_HEADER"
             if page > 1:
@@ -559,19 +676,26 @@ async def scan_and_rank_company(cdp: ResilientCDPClient, company_name: str, min_
 
             await cdp.navigate(search_url)
 
+            # Smooth scrolling to ensure lazy-loaded cards render
             for _ in range(3):
                 await cdp.eval("window.scrollBy(0, 650);")
-                await asyncio.sleep(0.4)
+                await asyncio.sleep(0.3)
+
+            # Check for no results
+            body_text = (await cdp.eval("document.body ? document.body.innerText : ''") or "").lower()
+            if "no results found" in body_text or "try removing filters" in body_text:
+                log(f"    Page {page}: No further results for query.")
+                break
 
             cards = await parse_cards_on_page(cdp)
-            added_this_page = 0
+            new_on_page = 0
 
             for card in cards:
                 u = card["url"].rstrip("/").split("?")[0]
-                if u in seen_urls:
+                if u in all_scanned_map:
                     continue
 
-                is_valid, score, tier_label = calculate_candidate_score(
+                is_valid, score, tier_name = calculate_smart_score(
                     card.get("name", ""),
                     card.get("headline", ""),
                     card.get("full", ""),
@@ -584,34 +708,62 @@ async def scan_and_rank_company(cdp: ResilientCDPClient, company_name: str, min_
                 card["url"] = u
                 card["target_company"] = company_name
                 card["score"] = score
-                card["tier"] = tier_label
-                candidates_pool.append(card)
-                seen_urls.add(u)
-                added_this_page += 1
+                card["tier"] = tier_name
+                card["status"] = "PENDING"
 
-            log(f"    Page {page}: +{added_this_page} profiles (Pool total: {len(candidates_pool)})")
-            if len(candidates_pool) >= min_needed * 2 or added_this_page == 0:
-                break
+                all_scanned_map[u] = card
+                new_on_page += 1
+                total_new_found += 1
+
+            log(f"    Page {page}: +{new_on_page} new profiles (Total pool: {len(all_scanned_map)})")
+
+            # Check if this category has run out of new profiles
+            if new_on_page == 0:
+                consecutive_empty_pages += 1
+                if consecutive_empty_pages >= 2:
+                    log(f"    [>] End of category results reached.")
+                    break
+            else:
+                consecutive_empty_pages = 0
+
+            # Periodic raw flush to /tmp/
+            if len(all_scanned_map) % 25 == 0 or page == 1:
+                try:
+                    with open(raw_tmp_path, "w") as f:
+                        json.dump(list(all_scanned_map.values()), f)
+                except Exception:
+                    pass
+
             await asyncio.sleep(1.2)
 
-    # Sort strictly descending by Score (Recruiters > PMs/Execs > Devs)
-    candidates_pool.sort(key=lambda x: x["score"], reverse=True)
+    # Convert to list and perform smart hierarchical sort
+    candidate_list = list(all_scanned_map.values())
+    candidate_list.sort(key=lambda x: x["score"], reverse=True)
 
-    slug = re.sub(r'[^a-zA-Z0-9_-]', '_', company_name.lower())
-    out_file = os.path.join(DATA_DIR, f"candidates_{slug}.json")
-    with open(out_file, "w") as f:
-        json.dump(candidates_pool, f, indent=2)
+    # Save sorted results to /tmp/ first
+    save_employees_to_txt(sorted_tmp_path, candidate_list)
 
-    log(f"[{GREEN}OK{RESET}] Scanned {len(candidates_pool)} verified employees. Saved to {out_file}")
-    return candidates_pool
+    # Atomically copy to persistent ~/.linkedscript/<company>_employees.txt
+    shutil.copyfile(sorted_tmp_path, final_cache_path)
+
+    log(f"\n{BOLD}{GREEN}======================================================{RESET}")
+    log(f"{BOLD}{GREEN}  ✓ FULL SCAN & RANKING COMPLETE!                     {RESET}")
+    log(f"{BOLD}{GREEN}  Total unique employees scanned: {len(candidate_list)}               {RESET}")
+    log(f"{BOLD}{GREEN}  Cached file saved: {final_cache_path} {RESET}")
+    log(f"{BOLD}{GREEN}======================================================{RESET}\n")
+
+    log("Top 15 candidates ranked in the cache file:")
+    for i, c in enumerate(candidate_list[:15], 1):
+        log(f"  {i}. [{c['tier']} | Score {c['score']}] {c['name']} — {c['headline'][:65]}")
+
+    return candidate_list
 
 
 # ==============================================================================
-# SECTION 3: DOUBLE-VERIFIED CONNECTOR (1m + 1-2m ms Jitter)
+# SECTION 3: DOUBLE-VERIFIED CONNECTOR (Status updated in ~/.linkedscript/)
 # ==============================================================================
 
 async def verify_in_sent_list(cdp: ResilientCDPClient, name: str) -> Tuple[bool, str]:
-    """Navigates to Sent Invitations and double-verifies candidate delivery."""
     log(f"[*] Navigating to Sent Invitations to verify delivery for {name}...")
     await cdp.navigate("https://www.linkedin.com/mynetwork/invitation-manager/sent/")
     await asyncio.sleep(3.5)
@@ -632,7 +784,6 @@ async def verify_in_sent_list(cdp: ResilientCDPClient, name: str) -> Tuple[bool,
 
 
 async def send_invite_to_candidate(cdp: ResilientCDPClient, candidate: Dict[str, Any]) -> str:
-    """Sends invitation, clicks send without note, handles email requirement, and double-verifies."""
     url = candidate["url"]
     name = candidate.get("name", "Unknown")
     company = candidate.get("target_company", "")
@@ -701,7 +852,7 @@ async def send_invite_to_candidate(cdp: ResilientCDPClient, candidate: Dict[str,
         await cdp.navigate(clean_url)
         await asyncio.sleep(3.0)
 
-        # Already connected check on profile
+        # Check if already 1st degree contact on profile
         is_already_contact = await cdp.eval("""
         (() => {
             const body = document.body ? document.body.innerText.toLowerCase() : '';
@@ -710,8 +861,6 @@ async def send_invite_to_candidate(cdp: ResilientCDPClient, candidate: Dict[str,
             const btns = Array.from(document.querySelectorAll('button'));
             const hasConnect = btns.some(b => b.innerText && b.innerText.trim().toLowerCase() === 'connect');
             const hasMessage = btns.some(b => b.innerText && b.innerText.trim().toLowerCase() === 'message');
-            
-            // If primary action is Message and there is no Connect button even in profile actions
             return hasMessage && !hasConnect;
         })()
         """)
@@ -754,7 +903,8 @@ async def send_invite_to_candidate(cdp: ResilientCDPClient, candidate: Dict[str,
 
         if click_res == "clicked_profile_connect":
             await asyncio.sleep(1.5)
-            # Check if modal asks for email
+
+            # Check if email is required on modal
             profile_email_prompt = await cdp.eval("""
             (() => {
                 const body = document.body ? document.body.innerText.toLowerCase() : '';
@@ -789,7 +939,6 @@ async def send_invite_to_candidate(cdp: ResilientCDPClient, candidate: Dict[str,
 
     await asyncio.sleep(2.5)
 
-    # Double Verification
     is_verified, snippet = await verify_in_sent_list(cdp, name)
     if is_verified:
         log(f"[+] {GREEN}DOUBLE-VERIFIED:{RESET} {name} confirmed in LinkedIn Sent Invitations list!")
@@ -800,16 +949,24 @@ async def send_invite_to_candidate(cdp: ResilientCDPClient, candidate: Dict[str,
         return "verification_failed"
 
 
-async def connect_top_candidates(cdp: ResilientCDPClient, candidates: List[Dict[str, Any]], count: int):
-    """Processes candidates until exactly count new invitations are sent, skipping existing contacts."""
-    log(f"\n=======================================================")
-    log(f"Stage 3: Connecting to Top {count} Candidates")
-    log(f"Rules: No Notes | Double-Verification | 1m + 1-2m ms Jitter")
-    log(f"Goal: Send exactly {count} NEW invitations (existing contacts skipped without advancing count)")
-    log(f"=======================================================")
+async def connect_top_candidates_from_cache(cdp: ResilientCDPClient, company_name: str, count: int):
+    """
+    Reads ~/.linkedscript/<company>_employees.txt and sends invites to top PENDING candidates.
+    Updates the 4th column in the txt file live: CONNECTED, ALREADY_CONTACT, SKIPPED_EMAIL.
+    """
+    cache_path = get_cache_filepath(company_name)
+    candidates = load_cached_employees(company_name)
 
-    state = load_state()
-    log(f"Target count: {count} | Active in state: {len(state['connected'])} connected, {len(state['skipped'])} skipped.")
+    if not candidates:
+        log(f"{RED}[ERROR] No candidates found in cache file: {cache_path}{RESET}")
+        sys.exit(1)
+
+    log(f"\n=======================================================")
+    log(f"Stage 3: Connecting to Top {count} Candidates from Cache")
+    log(f"Cache File: {cache_path}")
+    log(f"Goal: Send exactly {count} NEW invitations (updates 4th column in cache)")
+    log(f"Cadence: 1 minute + 1-2m randomized timeout (ms precision)")
+    log(f"=======================================================")
 
     sent_count = 0
     candidate_idx = 0
@@ -820,28 +977,26 @@ async def connect_top_candidates(cdp: ResilientCDPClient, candidates: List[Dict[
 
         u = c["url"].rstrip("/").split("?")[0]
         name = c.get("name", "Unknown")
-        company = c.get("target_company", "")
+        status = c.get("status", "PENDING").upper()
 
-        # 1. Skip if already in connected state
-        if any(u in x for x in state["connected"]):
-            log(f"[*] Skipping {name}: already in contacts / connected list. (Progress: {sent_count}/{count})")
+        # Skip non-pending
+        if status in ["CONNECTED", "ALREADY_CONTACT"]:
+            log(f"[*] Skipping {name}: status is '{status}' in cache. (Progress: {sent_count}/{count})")
+            continue
+        if status == "SKIPPED_EMAIL":
+            log(f"[*] Skipping {name}: marked 'SKIPPED_EMAIL' in cache. (Progress: {sent_count}/{count})")
             continue
 
-        # 2. Skip if previously skipped
-        if any(u in x for x in state["skipped"]):
-            log(f"[*] Skipping {name}: previously marked skipped. (Progress: {sent_count}/{count})")
-            continue
-
-        # 3. Skip if search snippet already showed 1st-degree connection
-        full_meta = (c.get("full", "") + " " + c.get("headline", "")).lower()
-        if "• 1st" in full_meta or "1st degree" in full_meta:
+        # Check search badge for 1st degree
+        headline_meta = c.get("headline", "").lower()
+        if "• 1st" in headline_meta or "1st degree" in headline_meta:
             log(f"[*] Skipping {name}: 1st-degree connection already in your contacts. (Progress: {sent_count}/{count})")
-            state["connected"].append(u)
-            save_state(state)
+            update_candidate_status_in_cache(company_name, u, "ALREADY_CONTACT")
             continue
 
         log(f"\n-------------------------------------------------------")
-        log(f"Candidate #{candidate_idx} (Target {sent_count + 1}/{count}): {BOLD}{name}{RESET} [{c.get('tier', 'Unknown')}] @ {company}")
+        log(f"Candidate #{candidate_idx} (Target {sent_count + 1}/{count}): {BOLD}{name}{RESET} @ {company_name}")
+        log(f"Headline: {c.get('headline', '')[:70]}")
         log(f"-------------------------------------------------------")
 
         try:
@@ -864,24 +1019,22 @@ async def connect_top_candidates(cdp: ResilientCDPClient, candidates: List[Dict[
             sys.exit(1)
 
         if result == "requires_email":
-            log(f"[*] {name} requires private email. Moving to next candidate without advancing counter (Progress: {sent_count}/{count}).")
-            state["skipped"].append(u)
-            save_state(state)
-            await asyncio.sleep(2.5)
+            log(f"[*] {name} requires private email. Marking 'SKIPPED_EMAIL' in cache without advancing counter (Progress: {sent_count}/{count}).")
+            update_candidate_status_in_cache(company_name, u, "SKIPPED_EMAIL")
+            await asyncio.sleep(2.0)
             continue
 
         if result == "already_connected":
-            log(f"[*] {name} is already in contacts. Moving to next candidate without advancing counter (Progress: {sent_count}/{count}).")
-            state["connected"].append(u)
-            save_state(state)
+            log(f"[*] {name} is already in contacts. Marking 'ALREADY_CONTACT' in cache without advancing counter (Progress: {sent_count}/{count}).")
+            update_candidate_status_in_cache(company_name, u, "ALREADY_CONTACT")
             await asyncio.sleep(2.0)
             continue
 
         if result == "connected":
-            state["connected"].append(u)
-            save_state(state)
+            update_candidate_status_in_cache(company_name, u, "CONNECTED")
             sent_count += 1
-            log(f"[+] Total sent in this session: {sent_count}/{count} (Overall database: {len(state['connected'])})")
+            log(f"[+] {GREEN}SUCCESS:{RESET} Marked '{name}' as CONNECTED in {cache_path}")
+            log(f"[+] Total sent in this session: {sent_count}/{count}")
 
             if sent_count >= count:
                 log(f"\n[DONE] Successfully achieved target goal of {count} sent connections!")
@@ -904,11 +1057,7 @@ async def connect_top_candidates(cdp: ResilientCDPClient, candidates: List[Dict[
                 await asyncio.sleep(min(30.0, remaining))
 
     if sent_count < count:
-        log(f"\n{YELLOW}[NOTICE]{RESET} Processed all {len(candidates)} available candidates. Total sent: {sent_count}/{count}.")
-
-    log(f"\n{BOLD}{GREEN}======================================================{RESET}")
-    log(f"{BOLD}{GREEN}  ✓ BATCH COMPLETE: {sent_count} invites sent & double-verified! {RESET}")
-    log(f"{BOLD}{GREEN}======================================================{RESET}\n")
+        log(f"\n{YELLOW}[NOTICE]{RESET} Processed all candidates in cache. Total sent: {sent_count}/{count}.")
 
 
 # ==============================================================================
@@ -918,6 +1067,7 @@ async def connect_top_candidates(cdp: ResilientCDPClient, candidates: List[Dict[
 def parse_args():
     company = None
     count = 10
+    force_rescan = False
 
     args = sys.argv[1:]
     i = 0
@@ -931,6 +1081,9 @@ def parse_args():
         elif arg in ["--count", "-n"] and i + 1 < len(args):
             count = int(args[i + 1])
             i += 2
+        elif arg in ["--rescan", "-r", "--fresh"]:
+            force_rescan = True
+            i += 1
         else:
             positional.append(arg)
             i += 1
@@ -946,25 +1099,26 @@ def parse_args():
     if not company:
         print(f"\n{BOLD}{RED}[ERROR] Missing company name argument.{RESET}")
         print(f"\n{BOLD}Usage:{RESET}")
-        print("  python3 run.py <company_name> <number_of_connections>")
+        print("  python3 run.py <company_name> <number_of_connections> [--rescan]")
         print("  python3 run.py --company <company_name> --count <number_of_connections>")
         print(f"\n{BOLD}Examples:{RESET}")
-        print('  python3 run.py "Mozilla" 10')
-        print('  python3 run.py "Shopify" 25')
-        print('  python3 run.py --company "Stripe" --count 15\n')
+        print('  python3 run.py "Shopify" 5')
+        print('  python3 run.py "Mozilla" 10 --rescan\n')
         sys.exit(1)
 
-    return company, count
+    return company, count, force_rescan
 
 
 async def main_unified():
-    company_name, connection_count = parse_args()
+    company_name, connection_count, force_rescan = parse_args()
+    cache_path = get_cache_filepath(company_name)
 
     print(f"\n{BOLD}{BLUE}======================================================{RESET}")
     print(f"{BOLD}{BLUE}       LinkedIn Automation AI - Unified Engine         {RESET}")
     print(f"{BOLD}{BLUE}======================================================{RESET}")
     print(f"• Target Company: {BOLD}{company_name}{RESET}")
     print(f"• Connections to send: {BOLD}{connection_count}{RESET}")
+    print(f"• Persistent Cache File: {CYAN}{cache_path}{RESET}")
     print(f"• Cadence: 1 minute + 1-2m randomized timeout (ms precision)")
     print(f"• Strict Safeguard: Single Window / Single Tab")
     print(f"• Verification: Sent Invitations dashboard check\n")
@@ -982,15 +1136,28 @@ async def main_unified():
         if not is_authenticated:
             sys.exit(0)
 
-        # Step 2: Employee Scanner & Priority Ranker (scan enough to fulfill target after skips)
-        scan_target = max(connection_count * 3, 25)
-        candidates = await scan_and_rank_company(cdp, company_name, min_needed=scan_target)
-        if not candidates:
-            log(f"{RED}[!] No valid candidates found for {company_name}. Aborting.{RESET}")
-            sys.exit(1)
+        # Step 2: Check if cached employees list exists or if full scan is required
+        has_cache = os.path.exists(cache_path) and len(load_cached_employees(company_name)) > 0
 
-        # Step 3: Double-Verified Auto-Connector
-        await connect_top_candidates(cdp, candidates, connection_count)
+        if has_cache and not force_rescan:
+            existing = load_cached_employees(company_name)
+            pending_count = sum(1 for c in existing if c.get("status") == "PENDING")
+            connected_count = sum(1 for c in existing if c.get("status") == "CONNECTED")
+            log(f"[{GREEN}CACHE HIT{RESET}] Found existing employee file: {cache_path}")
+            log(f"[*] Total in cache: {len(existing)} | Pending: {pending_count} | Connected: {connected_count}")
+            log(f"[*] Skipping scan. Proceeding directly to connection loop from cache.")
+            log(f"    (To force a new full scan, pass the --rescan flag: python3 run.py '{company_name}' {connection_count} --rescan)\n")
+        else:
+            if force_rescan and has_cache:
+                log(f"[*] Flag --rescan provided. Re-scanning all employees for {company_name}...")
+            else:
+                log(f"[*] No existing cache found for {company_name}. Starting FULL company scan...")
+
+            # Full scan: dumps to /tmp/ first, sorts, then stores into ~/.linkedscript/
+            await scan_all_employees_to_cache(cdp, company_name)
+
+        # Step 3: Double-Verified Auto-Connector (reads & updates ~/.linkedscript/)
+        await connect_top_candidates_from_cache(cdp, company_name, connection_count)
 
     finally:
         await cdp.close()
