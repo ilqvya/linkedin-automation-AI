@@ -202,6 +202,23 @@ async def send_invite_to_candidate(cdp: CDPClient, candidate: Dict[str, Any]) ->
         await cdp.navigate(clean_url)
         await asyncio.sleep(3.0)
 
+        # Already connected check on profile
+        is_already_contact = await cdp.eval("""
+        (() => {
+            const body = document.body ? document.body.innerText.toLowerCase() : '';
+            if (body.includes('1st degree connection') || body.includes('remove connection')) return true;
+            
+            const btns = Array.from(document.querySelectorAll('button'));
+            const hasConnect = btns.some(b => b.innerText && b.innerText.trim().toLowerCase() === 'connect');
+            const hasMessage = btns.some(b => b.innerText && b.innerText.trim().toLowerCase() === 'message');
+            
+            return hasMessage && !hasConnect;
+        })()
+        """)
+        if is_already_contact:
+            log(f"[*] Profile indicates {name} is already in your contacts (1st degree). Skipping.")
+            return "already_connected"
+
         click_res = await cdp.eval("""
         (() => {
             const btns = Array.from(document.querySelectorAll('button'));
@@ -269,32 +286,43 @@ async def send_invite_to_candidate(cdp: CDPClient, candidate: Dict[str, Any]) ->
 
 
 async def run_connector(candidates: List[Dict[str, Any]], count: int):
-    """Processes top N candidates from list with precise randomized delay."""
+    """Processes candidates until exactly count new invitations are sent, skipping existing contacts."""
     print(f"\n{BOLD}{BLUE}======================================================{RESET}")
     print(f"{BOLD}{BLUE}   Module 3: Connecting to Top {count} Candidates     {RESET}")
     print(f"{BOLD}{BLUE}======================================================{RESET}\n")
 
     state = load_state()
-    target_list = candidates[:count]
-    log(f"Processing target list of {len(target_list)} candidates (already connected in state: {len(state['connected'])}).")
+    log(f"Target count: {count} | Active in state: {len(state['connected'])} connected, {len(state['skipped'])} skipped.")
 
     sent_this_session = 0
+    candidate_idx = 0
 
-    for i, c in enumerate(target_list, 1):
+    while sent_this_session < count and candidate_idx < len(candidates):
+        c = candidates[candidate_idx]
+        candidate_idx += 1
+
         u = c["url"].rstrip("/").split("?")[0]
         name = c.get("name", "Unknown")
         company = c.get("target_company", "")
 
-        # Skip if already logged in state
+        # Skip if already in connected state
         if any(u in x for x in state["connected"]):
-            log(f"[{i}/{len(target_list)}] Already connected to {name}. Skipping.")
+            log(f"[*] Skipping {name}: already in contacts / connected list. (Progress: {sent_this_session}/{count})")
             continue
         if any(u in x for x in state["skipped"]):
-            log(f"[{i}/{len(target_list)}] Previously skipped {name}. Skipping.")
+            log(f"[*] Skipping {name}: previously marked skipped. (Progress: {sent_this_session}/{count})")
+            continue
+
+        # Skip if search snippet already showed 1st-degree connection
+        full_meta = (c.get("full", "") + " " + c.get("headline", "")).lower()
+        if "• 1st" in full_meta or "1st degree" in full_meta:
+            log(f"[*] Skipping {name}: 1st-degree connection already in your contacts. (Progress: {sent_this_session}/{count})")
+            state["connected"].append(u)
+            save_state(state)
             continue
 
         log(f"\n-------------------------------------------------------")
-        log(f"Candidate {i}/{len(target_list)}: {BOLD}{name}{RESET} [{c.get('tier', 'Unknown')}] @ {company}")
+        log(f"Candidate #{candidate_idx} (Target {sent_this_session + 1}/{count}): {BOLD}{name}{RESET} [{c.get('tier', 'Unknown')}] @ {company}")
         log(f"-------------------------------------------------------")
 
         # Connect via fresh CDP session per candidate
@@ -322,32 +350,50 @@ async def run_connector(candidates: List[Dict[str, Any]], count: int):
             sys.exit(1)
 
         if result == "requires_email":
+            log(f"[*] {name} requires private email. Moving to next candidate without advancing counter (Progress: {sent_this_session}/{count}).")
             state["skipped"].append(u)
             save_state(state)
-            log(f"[*] Moving to next candidate...")
-            await asyncio.sleep(3.0)
+            await asyncio.sleep(2.5)
             continue
 
         if result == "already_connected":
+            log(f"[*] {name} is already in contacts. Moving to next candidate without advancing counter (Progress: {sent_this_session}/{count}).")
             state["connected"].append(u)
             save_state(state)
+            await asyncio.sleep(2.0)
             continue
 
         if result == "connected":
             state["connected"].append(u)
             save_state(state)
             sent_this_session += 1
-            log(f"[+] Total sent in this session: {sent_this_session} (Overall: {len(state['connected'])})")
+            log(f"[+] Total sent in this session: {sent_this_session}/{count} (Overall: {len(state['connected'])})")
 
             # Check if finished
-            if i >= len(target_list):
-                log("[DONE] All target candidates processed!")
+            if sent_this_session >= count:
+                log(f"[DONE] Successfully achieved target goal of {count} sent connections!")
                 break
 
             # 1 minute + 1 to 2 minute random timeout with millisecond precision
             # 60s base + random uniform(60.0, 120.0) -> 120.000s to 180.000s
             random_jitter = random.uniform(60.0, 120.0)
             total_wait = round(60.0 + random_jitter, 3)
+
+            mins = int(total_wait // 60)
+            secs = total_wait % 60
+            log(f"[*] {YELLOW}Anti-Bot Cadence:{RESET} Sleeping for {BOLD}{total_wait:.3f}s{RESET} (~{mins}m {secs:.1f}s)...")
+
+            # Countdown in terminal
+            start_time = time.time()
+            while True:
+                remaining = total_wait - (time.time() - start_time)
+                if remaining <= 0:
+                    break
+                log(f"    ... {remaining:.1f}s remaining before next invite")
+                await asyncio.sleep(min(30.0, remaining))
+
+    if sent_this_session < count:
+        log(f"\n{YELLOW}[NOTICE]{RESET} Processed all {len(candidates)} available candidates. Total sent: {sent_this_session}/{count}.")
 
             mins = int(total_wait // 60)
             secs = total_wait % 60
