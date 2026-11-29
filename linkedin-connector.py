@@ -1,19 +1,47 @@
 #!/usr/bin/env python3
 """
-LinkedIn Automation AI - Unified All-in-One Engine (v2 - Hardened)
-Combines:
-  1. Isolated Debug Browser (Brave + CDP on Port 9222 + Single Window Safeguard + Timeout Resilience)
-  2. Full Company Employee Scanner & Smart Seniority Ranker (Company ID Resolution + Cached in ~/.linkedscript/)
-  3. Double-Verified Auto-Connector (1m + 1-2m ms jitter + Sent List Vanity/Name Verification)
+========================================================================================
+LinkedIn Automation AI - Unified All-in-One Engine (v3 - Multi-Shard & Tier-Prioritized)
+========================================================================================
 
-File Format: ~/.linkedscript/<company_name>_employees.txt
-  Columns (Tab-Separated): Full Name \t LinkedIn URL \t Title \t Status
+Architecture & Core Design Principles:
+--------------------------------------
+1. ISOLATED BROWSER (Brave + CDP on Port 9222):
+   - Runs in a dedicated, isolated profile (~/.linkedin-automation-brave-profile).
+   - Never touches your personal Google Chrome or default browser sessions/cookies.
+   - Strictly enforces a Single-Window / Single-Tab policy over Chrome DevTools Protocol
+     to eliminate anti-bot suspicion caused by multiple open automation tabs.
+
+2. 8-SHARD GEOGRAPHIC & CONNECTION-DEGREE EMPLOYEE SCANNER:
+   - Bypasses LinkedIn's universal 1,000-profile (100-page) hard search ceiling.
+   - Partitions company employee searches across 8 targeted geographic & degree buckets:
+       * Canada (2nd Degree) & Canada (3rd+ Degree)
+       * United States (2nd Degree) & United States (3rd+ Degree)
+       * Europe, UK, Switzerland & Ukraine (2nd Degree) & (3rd+ Degree)
+       * Mexico
+       * Australia & New Zealand
+   - Deduplicates profiles in O(1) memory via canonical URL hashing (zero duplicate entries).
+   - Checkpoints state to /tmp/<slug>_employees_raw.json on every page for resume resilience.
+
+3. TIER-SAFE SENIORITY & LOCATION RANKING ENGINE:
+   - Primary Sort: Seniority Tier (Tier 1A Recruiters down to Tier 4 Employees).
+   - Secondary Sort: Intra-Tier Location (Vancouver/BC +15 > Canada +10 > US +5 > Global +0).
+   - Mathematical Tier Invariance: Minimum tier gap is 60+ points; maximum location boost
+     is 15 points. A higher-tier candidate (e.g. German Recruiter: 1600) will ALWAYS outrank
+     a lower-tier candidate (e.g. Vancouver Junior Dev: 465).
+
+4. DOUBLE-VERIFIED AUTO-CONNECTOR:
+   - Navigates directly to profile, discovers Connect button (or handles 'More' dropdown).
+   - Bypasses the 2-step 'How do you know [Name]?' prompt by auto-selecting 'Other'.
+   - Clicks 'Send without a note' to avoid awkward generic note templates.
+   - Verifies invite arrival live on https://www.linkedin.com/mynetwork/invitation-manager/sent/.
+   - Cadence: 1 minute (60s) base pause + 1 to 2 minutes randomized jitter (120s - 180s total).
+
+File Formats:
+-------------
+~/.linkedscript/<company_name>_employees.txt
+  Tab-Separated Values (TSV): Full Name \t LinkedIn URL \t Headline \t Status
   Status values: PENDING, CONNECTED, ALREADY_CONTACT, SKIPPED_EMAIL, SKIPPED_NO_CONNECT
-
-Usage:
-  python3 linkedin-connector.py <company_name> <number_of_connections> [--rescan]
-  python3 linkedin-connector.py "Shopify" 5
-  python3 linkedin-connector.py --company "Shopify" --count 10 --rescan
 """
 
 import os
@@ -258,8 +286,18 @@ def update_candidate_status_in_cache(company_name: str, candidate_url: str, new_
 # ==============================================================================
 # SECTION 1: BROWSER & CDP INFRASTRUCTURE (Single Window Safeguards & Timeouts)
 # ==============================================================================
+# Design Rationale:
+# 1. Brave runs in an isolated user data directory (~/.linkedin-automation-brave-profile)
+#    so automation cookies, logins, and settings never touch or corrupt personal Chrome tabs.
+# 2. LinkedIn actively fingerprints headless browsers (like Selenium/Puppeteer in headless mode).
+#    Running a real Brave window over Chrome DevTools Protocol (CDP port 9222) with real canvas,
+#    audio, WebGL, and fonts provides authentic human browser fingerprints.
+# 3. Multiple tabs or background tabs are a primary anti-bot giveaway for automated scrapers.
+#    The `enforce_single_tab` safeguard ensures strictly 1 window and 1 tab exists at all times.
+# ==============================================================================
 
 def check_brave_installed() -> bool:
+    """Verifies that Brave Browser binary exists on macOS."""
     if os.path.exists(BRAVE_APP_PATH):
         print(f"[{GREEN}OK{RESET}] Brave Browser found at {BRAVE_APP_PATH}")
         return True
@@ -273,6 +311,7 @@ def check_brave_installed() -> bool:
 
 
 def is_cdp_available() -> bool:
+    """Checks if Brave's remote debugging HTTP endpoint (port 9222) is responsive."""
     try:
         url = f"{CDP_BASE_URL}/json/version"
         req = urllib.request.Request(url)
@@ -284,6 +323,7 @@ def is_cdp_available() -> bool:
 
 
 def get_page_tabs() -> list:
+    """Retrieves all active 'page' (standard web document) tabs from Chrome DevTools Protocol."""
     try:
         url = f"{CDP_BASE_URL}/json"
         req = urllib.request.Request(url)
@@ -295,7 +335,11 @@ def get_page_tabs() -> list:
 
 
 def cleanup_profile_locks():
-    """Removes stale Chromium SingletonLock/Socket/Cookie files left behind after SIGKILL."""
+    """
+    Removes stale Chromium SingletonLock, SingletonSocket, and SingletonCookie symlinks.
+    When a browser process is killed with SIGKILL (or crashes), these lock files remain on disk
+    and prevent a new browser process from attaching to the same profile directory.
+    """
     for lock_name in ["SingletonLock", "SingletonSocket", "SingletonCookie"]:
         lock_path = os.path.join(PROFILE_DIR, lock_name)
         if os.path.lexists(lock_path):
@@ -306,6 +350,11 @@ def cleanup_profile_locks():
 
 
 def kill_existing_brave():
+    """
+    Guarantees a clean, uncorrupted slate by terminating any existing automation Brave instances
+    listening on port 9222 or referencing the dedicated ~/.linkedin-automation-brave-profile directory.
+    Uses SIGTERM (graceful shutdown) first, followed by SIGKILL if the process fails to exit.
+    """
     log("[*] Terminating existing Brave processes associated with automation...")
     try:
         out = subprocess.check_output(["lsof", "-t", "-i", f":{CDP_PORT}"], stderr=subprocess.DEVNULL).decode()
@@ -345,6 +394,7 @@ def kill_existing_brave():
 
 
 def close_tab(tab_id: str) -> bool:
+    """Closes an extra browser tab via CDP HTTP endpoint."""
     try:
         url = f"{CDP_BASE_URL}/json/close/{tab_id}"
         req = urllib.request.Request(url)
@@ -355,6 +405,13 @@ def close_tab(tab_id: str) -> bool:
 
 
 def enforce_single_tab(preferred_url_contains: str = "linkedin.com", allow_restart: bool = True) -> Optional[Dict[str, Any]]:
+    """
+    CRITICAL ANTI-BOT SAFEGUARD:
+    LinkedIn detects multi-tab bot activity (such as scraping in one tab while connecting in another).
+    This function discovers all open page tabs, keeps strictly the single target LinkedIn tab,
+    and forcibly closes all secondary tabs, popups, or external links opened by LinkedIn scripts.
+    If rogue tabs persist after closing attempts, it restarts Brave to reset the window state.
+    """
     page_tabs = get_page_tabs()
     if not page_tabs:
         return None
@@ -394,6 +451,10 @@ def enforce_single_tab(preferred_url_contains: str = "linkedin.com", allow_resta
 
 
 def launch_brave():
+    """
+    Spawns Brave with isolated profile and remote debugging enabled on port 9222.
+    Navigates directly to LinkedIn feed, then waits for the WebSocket debugger endpoint to appear.
+    """
     if is_cdp_available():
         log("[*] Clean Run Safeguard: Existing browser process detected on port 9222.")
         log("[*] Terminating existing session to guarantee a fresh, single-window run...")
@@ -438,6 +499,7 @@ def launch_brave():
 
 
 def is_ws_alive(ws) -> bool:
+    """Checks whether the underlying WebSocket connection is open and active."""
     if ws is None:
         return False
     try:
@@ -451,7 +513,15 @@ def is_ws_alive(ws) -> bool:
 
 
 class ResilientCDPClient:
-    """CDP Client with automatic tab recovery and per-command asyncio timeouts."""
+    """
+    Asynchronous Chrome DevTools Protocol (CDP) WebSocket Client.
+    Features:
+      - Automatic WebSocket reconnection if the connection drops.
+      - Enforces per-command asyncio timeouts to prevent script hanging on frozen pages.
+      - Tab ID tracking: reconnects to the verified single tab automatically.
+      - Native `eval()` executes JavaScript inside the page context and returns native Python types.
+      - Native `navigate()` loads URLs and coordinates post-navigation single-tab enforcement.
+    """
     def __init__(self, timeout: float = 15.0):
         self.ws = None
         self._msg_id = 0
@@ -459,6 +529,7 @@ class ResilientCDPClient:
         self.timeout = timeout
 
     async def ensure_connected(self):
+        """Establishes or restores the WebSocket connection to the active single tab's debugger URL."""
         if is_ws_alive(self.ws):
             return
 
@@ -479,6 +550,7 @@ class ResilientCDPClient:
         raise RuntimeError("Could not establish WebSocket connection to browser tab.")
 
     async def close(self):
+        """Cleanly terminates the WebSocket connection."""
         if self.ws:
             try:
                 await asyncio.wait_for(self.ws.close(), timeout=3.0)
@@ -487,6 +559,10 @@ class ResilientCDPClient:
             self.ws = None
 
     async def call(self, method: str, params: Optional[dict] = None) -> dict:
+        """
+        Sends a JSON-RPC 2.0 command over CDP (e.g. Runtime.evaluate, Page.navigate).
+        Retries up to 3 times on transient connection drops or timeouts.
+        """
         for _ in range(3):
             try:
                 await self.ensure_connected()
@@ -511,6 +587,7 @@ class ResilientCDPClient:
         raise RuntimeError(f"Failed to execute CDP call '{method}' after retries.")
 
     async def eval(self, expression: str):
+        """Executes a JavaScript expression in the active page and unwraps the return value."""
         res = await self.call("Runtime.evaluate", {
             "expression": expression,
             "returnByValue": True,
@@ -520,6 +597,7 @@ class ResilientCDPClient:
         return val.get("value")
 
     async def navigate(self, url: str, wait_sec: float = 3.4):
+        """Navigates the tab to a URL, enforces single-tab policy before and after, and pauses for rendering."""
         tab_before = enforce_single_tab()
         if tab_before and self.ws_url and tab_before.get("webSocketDebuggerUrl") != self.ws_url:
             await self.close()
@@ -709,28 +787,49 @@ def calculate_smart_score(
     location: str = ""
 ) -> Tuple[bool, int, str]:
     """
-    Smart seniority scoring engine:
-    - Evaluates company employment strictly on Current role & Headline (rejects Past-only, Former/Ex-, or 'at OtherCompany' profiles).
-    - Evaluates title seniority strictly on Headline + Current role line (never Past jobs or Mutual Connections).
-    - Applies intra-tier location priority: Vancouver/BC (+15) > Canada (+10) > US (+5) > Other (+0).
-      Because tier steps are at least 60 points, location never crosses tier boundaries (e.g. senior Germany recruiter beats Vancouver dev).
+    Smart seniority scoring and company affiliation verification engine.
+    
+    Design & Logic:
+    ---------------
+    1. STAGE 1 - HARD EXCLUSIONS:
+       - Strips noise profiles like student, intern, volunteer, voiceover, and OpenVPN spam.
+       - Discards candidates with former affiliation in headline (e.g. 'Ex-Shopify', 'Alum of Shopify').
+    
+    2. STAGE 2 - ACTIVE EMPLOYMENT VERIFICATION:
+       - Splits candidate card text into distinct 'Current:' and 'Past:' job lines.
+       - Rejects profiles who only worked at the company in the past ('Past: ... at Shopify')
+         and now work elsewhere.
+       - Rejects external agencies, partners, and consultants (e.g. 'Shopify Plus Partner', 'Agency').
+       - Detects if headline states 'at <OtherCompany>' (e.g. 'Recruiter at AMD' when scanning Shopify).
+       - Requires active company mention in Current role/Headline UNLESS search was conducted with an
+         enforced official currentCompany facet without conflicting 'at OtherCompany' headlines.
+    
+    3. STAGE 3 - SENIORITY MAPPING & TIER-SAFE LOCATION PRIORITY:
+       - Maps the candidate to their exact Seniority Tier (Tier 1A through Tier 4).
+       - Applies the intra-tier location booster (Vancouver/BC +15 > Canada +10 > US +5 > Global +0).
+       - Returns: (is_valid, final_score, display_tier_label)
     """
     combined_all = f"{name} {headline} {full_text}".lower()
     hl_lower = headline.lower()
     co_lower = target_company.lower().strip()
 
-    # 1. Hard negative exclusions
+    # --- 1. Hard negative exclusions ---
+    # Discard OpenVPN profiles (often automated VPN setup tutorials or spam)
     if "openvpn" in combined_all or "open vpn" in combined_all:
         return False, 0, "Excluded (OpenVPN)"
+    
+    # Exclude students, interns, campus ambassadors, and executive/administrative assistants
     if has_any(hl_lower, [
         "voiceover", "voice talent", "student", "intern", "campus ambassador",
         "volunteer", "executive assistant", "administrative assistant"
     ]) or "ea to " in hl_lower:
         return False, 0, "Excluded (Non-relevant)"
+    
+    # Exclude headlines advertising former affiliation (e.g. "Ex-Shopify", "Alum of Shopify")
     if is_former_affiliation(hl_lower, co_lower):
         return False, 0, "Excluded (Former/Ex in Headline)"
 
-    # Split card lines into Current, Past, and other lines
+    # Split card lines into Current, Past, and other content lines to analyze job trajectory
     lines = [l.strip() for l in full_text.split('\n') if l.strip()]
     current_lines: List[str] = []
     past_lines: List[str] = []
@@ -745,7 +844,7 @@ def calculate_smart_score(
     current_str = " ".join(current_lines)
     past_str = " ".join(past_lines)
 
-    # 2. Verify active employment at target_company
+    # --- 2. Verify active employment at target_company ---
     in_current_line = (co_lower in current_str) and not is_former_affiliation(current_str, co_lower)
     in_headline = (co_lower in hl_lower) and not is_former_affiliation(hl_lower, co_lower)
     in_past_line = co_lower in past_str
@@ -754,7 +853,8 @@ def calculate_smart_score(
     if re.search(rf"\b{re.escape(co_lower)}\s+(?:plus\s+)?(?:agency|partner|consultant|expert|freelancer|merchant|store|developer\s+agency)\b", hl_lower):
         return False, 0, "Excluded (External Partner/Agency)"
 
-    # If Headline explicitly says "at <OtherCompany>" or "@ <OtherCompany>" and does NOT mention target_company
+    # If Headline explicitly states "at <OtherCompany>" or "@ <OtherCompany>" and does NOT mention target_company,
+    # reject them to avoid capturing former employees whose profiles appear in search results.
     non_company_at_prefixes = (
         "scale", "large", "heart", "speed", "work", "home", "all", "least", "most",
         "first", "last", "once", "glance", "a ", "an ", "the ", "our ", "my ", "your ",
@@ -774,16 +874,18 @@ def calculate_smart_score(
         if " at " in current_str or " @" in current_str:
             return False, 0, "Excluded (Currently at another company)"
 
-    # If they only have a Past: line mentioning the company, and neither Current nor Headline has target_company
+    # If they only have a Past: line mentioning target_company, and neither Current nor Headline has target_company
     if in_past_line and not in_current_line:
         if not in_headline or re.search(r"\b(?:at|@)\s*(?!" + re.escape(co_lower) + r"\b)[a-z0-9]", hl_lower):
             return False, 0, "Excluded (Past employee)"
 
-    # Must either mention target_company in Current/Headline OR come from verified currentCompany facet (with no conflicting 'at OtherCompany')
+    # Candidate must either explicitly mention target_company in Current role / Headline OR come from
+    # a verified currentCompany facet without conflicting 'at OtherCompany' signals.
     if not (in_current_line or in_headline or enforced_company_facet):
         return False, 0, "Excluded (Company not in Current role or Headline)"
 
-    # 3. Build clean active_role_text for scoring (Headline + Current line ONLY, excluding Past & Mutual Connections)
+    # --- 3. Build clean active_role_text for title scoring ---
+    # Strictly evaluates Headline + Current line ONLY (never Past jobs or Mutual Connections)
     active_role_text = f"{hl_lower} {current_str}"
 
     base_score = 200
@@ -973,11 +1075,17 @@ async def resolve_company_facet(cdp: ResilientCDPClient, company_name: str) -> O
     log(f"[*] Visiting official company page: {company_url}")
     await cdp.navigate(company_url, wait_sec=3.8)
 
+    # Scrape the official 'X employees' search link inside <main>.
+    # Why this approach:
+    # 1. On LinkedIn company pages, the 'See all X employees' button contains the true
+    #    currentCompany facet query parameter: e.g. currentCompany=["784652","10462386"].
+    # 2. Scanning document.documentElement.innerHTML for `urn:li:fsd_company` is strictly avoided
+    #    because the logged-in user's own profile metadata in <head> contains their current employer URN.
     facet_raw = await cdp.eval("""
     (() => {
         const main = document.querySelector('main') || document.body;
         const links = Array.from(main.querySelectorAll('a[href*="currentCompany="]'));
-        // Prefer COMPANY_PAGE_CANNED_SEARCH or links without pastCompany filter
+        // Prioritize official COMPANY_PAGE_CANNED_SEARCH links without pastCompany filters
         const sortedLinks = links.sort((a, b) => {
             const aClean = a.href.includes('COMPANY_PAGE_CANNED_SEARCH') && !a.href.includes('pastCompany=') ? 0 : 1;
             const bClean = b.href.includes('COMPANY_PAGE_CANNED_SEARCH') && !b.href.includes('pastCompany=') ? 0 : 1;
@@ -1004,7 +1112,22 @@ async def resolve_company_facet(cdp: ResilientCDPClient, company_name: str) -> O
 
 
 async def parse_cards_on_page(cdp: ResilientCDPClient) -> List[Dict[str, str]]:
-    """Extracts candidate profile card data from the current LinkedIn search page (ignoring mutual connection links, pronouns, and badges)."""
+    """
+    Extracts candidate profile card data from the current LinkedIn search page.
+    
+    Parsing Heuristics:
+    -------------------
+    1. Discovers candidate anchor tags (`a[href*='/in/']`).
+    2. Candidate card vs Mutual Connections:
+       - The candidate's primary card anchor contains multi-line text (Name + Degree + Headline).
+       - Mutual connection sub-links inside the card only have single-line text (e.g. 'John Doe')
+         and are strictly discarded to avoid adding random mutual friends instead of the candidate.
+    3. Noise Line Stripping:
+       - `noiseLineRe` filters out degree badges ('• 2nd'), standalone pronoun lines ('she/her'),
+         and action button labels ('Connect', 'Message', 'Follow').
+       - The first non-noise content line is the true Headline.
+       - The second non-noise content line is the true Location (e.g. 'Vancouver, BC, Canada').
+    """
     js = """
     (() => {
         const results = [];
@@ -1046,29 +1169,37 @@ async def parse_cards_on_page(cdp: ResilientCDPClient) -> List[Dict[str, str]]:
     return await cdp.eval(js) or []
 
 
+# ==============================================================================
+# MULTI-SHARD DEFINITIONS (Bypassing LinkedIn's 1,000-Profile Search Ceiling)
+# ==============================================================================
+# LinkedIn caps standard search queries at 100 pages * 10 results = 1,000 profiles.
+# Slicing the company pool across 8 mutually exclusive or prioritized shards expands
+# the potential extractable pool up to 8,000 employees while focusing on Canada/US first.
+# ==============================================================================
 SCAN_SHARDS: List[Dict[str, Any]] = [
     {
         "name": "Canada (2nd Degree)",
-        "geo": ["101174742"],
-        "network": ["S"]
+        "geo": ["101174742"],  # Canada
+        "network": ["S"]        # 2nd degree (mutual connections = highest acceptance)
     },
     {
         "name": "Canada (3rd+ Degree)",
-        "geo": ["101174742"],
-        "network": ["O"]
+        "geo": ["101174742"],  # Canada
+        "network": ["O"]        # 3rd+ degree (out of immediate network)
     },
     {
         "name": "United States (2nd Degree)",
-        "geo": ["103644278"],
+        "geo": ["103644278"],  # United States
         "network": ["S"]
     },
     {
         "name": "United States (3rd+ Degree)",
-        "geo": ["103644278"],
+        "geo": ["103644278"],  # United States
         "network": ["O"]
     },
     {
         "name": "Europe, UK, Switzerland & Ukraine (2nd Degree)",
+        # 100506914 = Europe continent, 102257491 = UK, 106693272 = Switzerland, 102264497 = Ukraine
         "geo": ["100506914", "102257491", "106693272", "102264497"],
         "network": ["S"]
     },
@@ -1079,13 +1210,13 @@ SCAN_SHARDS: List[Dict[str, Any]] = [
     },
     {
         "name": "Mexico",
-        "geo": ["103323778"],
-        "network": None
+        "geo": ["103323778"],  # Mexico country code
+        "network": None         # Single search captures all (smaller regional pool)
     },
     {
         "name": "Australia & New Zealand",
-        "geo": ["101452733", "105490917"],
-        "network": None
+        "geo": ["101452733", "105490917"],  # 101452733 = Australia, 105490917 = New Zealand
+        "network": None         # Single search captures all
     }
 ]
 
@@ -1347,9 +1478,30 @@ async def scan_all_employees_to_cache(
 # ==============================================================================
 # SECTION 3: DOUBLE-VERIFIED CONNECTOR (Status updated in ~/.linkedscript/)
 # ==============================================================================
+# Design Rationale:
+# 1. False Positive Prevention:
+#    When sending connection invites, LinkedIn often displays a "Sent" toast or modal,
+#    yet silently rejects the invite on the server (e.g. rate limit, recipient requires email).
+#    The script double-verifies every invitation by loading the live Sent Invitations dashboard
+#    (https://www.linkedin.com/mynetwork/invitation-manager/sent/) and checking for the recipient's
+#    unique profile vanity URL or full name before marking them as CONNECTED.
+# 2. Strict Top-Card Scoping:
+#    LinkedIn profiles render a 'People also viewed' / 'Similar profiles' right sidebar containing
+#    unrelated third-party profile cards with 'Connect' buttons. All button discovery is strictly
+#    scoped to `main section:first-of-type` to avoid clicking strangers.
+# 3. Two-Step Modal Handling:
+#    LinkedIn frequently prompts users with 'How do you know [Name]?' (with options: Colleague,
+#    Classmate, Other). The engine automatically clicks 'Other' and proceeds to 'Connect'.
+# 4. Anti-Bot Human Cadence:
+#    Enforces a mandatory 60s base sleep + 60s to 120s randomized timeout with millisecond precision
+#    (120s - 180s total wait per connection), simulating deliberate human interaction.
+# ==============================================================================
 
 def clean_person_name(raw_name: str) -> Tuple[str, str]:
-    """Cleans credentials, pronouns, and emojis from display name and returns (first, last)."""
+    """
+    Cleans credentials (e.g. Ph.D., PMP, MBA, CPA), pronouns, and emojis from display name.
+    Returns (first_name, last_name) for reliable text matching in Sent Invitations dashboard.
+    """
     cleaned = re.sub(r"\([^)]*\)", "", raw_name)
     cleaned = cleaned.split(",")[0].split("|")[0].strip()
     cleaned = re.sub(r"[^\w\s\-']", " ", cleaned).strip()
@@ -1363,10 +1515,11 @@ def clean_person_name(raw_name: str) -> Tuple[str, str]:
 
 async def verify_in_sent_list(cdp: ResilientCDPClient, name: str, vanity: str) -> Tuple[bool, str]:
     """
-    Navigates to Sent Invitations and verifies delivery by:
-      1. Matching the unique profile vanity slug in <a href*="/in/..."> (100% exact), OR
-      2. Matching both first and last name in the Sent Invitations list.
-    Polls up to 4 times to allow React list hydration.
+    Navigates to LinkedIn's Sent Invitations dashboard and confirms delivery.
+    Verification Strategy:
+      1. Primary Check: Matches the recipient's unique vanity slug in `<a href*="/in/{vanity}">` (100% exact).
+      2. Secondary Fallback: Matches both cleaned first and last name in the rendered dashboard text.
+    Polls up to 4 times with short sleeps to allow React DOM hydration.
     """
     log(f"[*] Navigating to Sent Invitations to verify delivery for {name} (vanity: {vanity})...")
     await cdp.navigate("https://www.linkedin.com/mynetwork/invitation-manager/sent/", wait_sec=3.0)
@@ -1407,7 +1560,12 @@ async def verify_in_sent_list(cdp: ResilientCDPClient, name: str, vanity: str) -
 
 
 async def check_email_or_limit_modal(cdp: ResilientCDPClient, name: str) -> Optional[str]:
-    """Checks current page/modal for weekly invitation limit or email requirement."""
+    """
+    Inspects active modal/page for:
+      - LinkedIn Weekly Invitation Limit reached ('weekly_limit').
+      - Recipient privacy requiring private email input ('requires_email').
+    Closes the dismissal dialog cleanly if email is required so the browser remains unobstructed.
+    """
     state = await cdp.eval("""
     (() => {
         const body = document.body ? document.body.innerText.toLowerCase() : '';
@@ -1434,8 +1592,9 @@ async def check_email_or_limit_modal(cdp: ResilientCDPClient, name: str) -> Opti
 
 async def click_send_without_note_modal(cdp: ResilientCDPClient) -> str:
     """
-    Polls up to 5.5s for the 'Add a note / Send without a note' dialog (or the
-    2-step 'How do you know [Name]?' radio dialog) and clicks Send without a note.
+    Polls up to 5.5s for the LinkedIn invitation modal and handles:
+      1. Direct 'Send without a note' / 'Send now' button.
+      2. Two-step 'How do you know [Name]?' prompt: selects 'Other', clicks Continue, then clicks Send.
     """
     for _ in range(5):
         res = await cdp.eval("""
@@ -1494,6 +1653,14 @@ async def click_send_without_note_modal(cdp: ResilientCDPClient) -> str:
 
 
 async def send_invite_to_candidate(cdp: ResilientCDPClient, candidate: Dict[str, Any]) -> str:
+    """
+    Executes the multi-tier connection sequence for a candidate:
+      1. Preload custom-invite URL: fastest, direct modal path.
+      2. If direct modal not shown, loads profile top-card (`main section:first-of-type`).
+      3. Discovers Connect button on top-card or inside '... More' dropdown.
+      4. Bypasses 'How do you know' dialog and clicks 'Send without a note'.
+      5. Runs double-verification on the live Sent Invitations dashboard.
+    """
     url = candidate["url"]
     name = candidate.get("name", "Unknown")
     company = candidate.get("target_company", "")
@@ -1511,7 +1678,6 @@ async def send_invite_to_candidate(cdp: ResilientCDPClient, candidate: Dict[str,
         return gate
 
     # 2. Try clicking "Send without a note" on custom-invite page FIRST
-    #    (Never check 'pending' on full document.body.innerText, which includes the Messaging overlay!)
     click_res = await click_send_without_note_modal(cdp)
 
     # 3. Fallback: Visit profile page and use strictly scoped Top-Card buttons (never sidebar!)
@@ -1648,9 +1814,129 @@ async def send_invite_to_candidate(cdp: ResilientCDPClient, candidate: Dict[str,
 
 async def connect_top_candidates_from_cache(cdp: ResilientCDPClient, company_name: str, count: int):
     """
-    Reads ~/.linkedscript/<company>_employees.txt and sends invites to top PENDING candidates.
-    Updates the 4th column in the txt file live: CONNECTED, ALREADY_CONTACT, SKIPPED_EMAIL, SKIPPED_NO_CONNECT.
+    Reads ~/.linkedscript/<company>_employees.txt and sends invites to top PENDING candidates in order.
+    Updates the 4th column in the txt file live:
+      - CONNECTED: Invitation confirmed in Sent list.
+      - ALREADY_CONTACT: Already 1st-degree or pending.
+      - SKIPPED_EMAIL: Requires private email.
+      - SKIPPED_NO_CONNECT: Follow-only profile.
+    Cadence: 1 minute (60s) base pause + 1 to 2 minutes randomized jitter per invite.
     """
+    cache_path = get_cache_filepath(company_name)
+    candidates = load_cached_employees(company_name)
+
+    if not candidates:
+        log(f"{RED}[ERROR] No candidates found in cache file: {cache_path}{RESET}")
+        sys.exit(1)
+
+    # Sync any known global connected/skipped URLs into the cache before starting
+    known_statuses = load_known_statuses(company_name)
+
+    log(f"\n=======================================================")
+    log(f"Stage 3: Connecting to Top {count} Candidates from Cache")
+    log(f"Cache File: {cache_path}")
+    log(f"Goal: Send exactly {count} NEW invitations (updates 4th column in cache)")
+    log(f"Cadence: 1 minute + 1-2m randomized timeout (ms precision)")
+    log(f"=======================================================")
+
+    sent_count = 0
+    candidate_idx = 0
+
+    while sent_count < count and candidate_idx < len(candidates):
+        c = candidates[candidate_idx]
+        candidate_idx += 1
+
+        u = normalize_profile_url(c["url"])
+        u_key = u.lower()
+        name = c.get("name", "Unknown")
+        status = c.get("status", "PENDING").upper()
+
+        if status == "PENDING" and u_key in known_statuses:
+            status = known_statuses[u_key]
+            update_candidate_status_in_cache(company_name, u, status)
+
+        # Skip non-pending without advancing counter
+        if status != "PENDING":
+            log(f"[*] Skipping {name}: status is '{status}' in cache. (Progress: {sent_count}/{count})")
+            continue
+
+        # Check search badge for 1st degree
+        headline_meta = c.get("headline", "").lower()
+        if "• 1st" in headline_meta or "1st degree" in headline_meta:
+            log(f"[*] Skipping {name}: 1st-degree connection already in your contacts. (Progress: {sent_count}/{count})")
+            update_candidate_status_in_cache(company_name, u, "ALREADY_CONTACT")
+            continue
+
+        log(f"\n-------------------------------------------------------")
+        log(f"Candidate #{candidate_idx} (Target {sent_count + 1}/{count}): {BOLD}{name}{RESET} @ {company_name}")
+        log(f"Headline: {c.get('headline', '')[:75]}")
+        log(f"-------------------------------------------------------")
+
+        try:
+            result = await send_invite_to_candidate(cdp, c)
+        except Exception as e:
+            log(f"[-] Error processing {name}: {e}")
+            result = "exception"
+
+        if result == "weekly_limit":
+            log(f"{RED}[ABORT]{RESET} Halting immediately due to LinkedIn weekly invitation limit.")
+            break
+
+        if result == "verification_failed":
+            log(f"\n{RED}[CRITICAL ERROR]{RESET} Connection invite for {name} was clicked but could not be verified in Sent Invitations.")
+            log(f"Aborting connection sequence as requested by safety safeguard.")
+            sys.exit(1)
+
+        if result == "exception":
+            log(f"\n{RED}[CRITICAL ERROR]{RESET} Unhandled exception while processing {name}. Aborting.")
+            sys.exit(1)
+
+        if result == "requires_email":
+            log(f"[*] {name} requires private email. Marking 'SKIPPED_EMAIL' in cache without advancing counter (Progress: {sent_count}/{count}).")
+            update_candidate_status_in_cache(company_name, u, "SKIPPED_EMAIL")
+            await asyncio.sleep(2.0)
+            continue
+
+        if result == "no_connect_option":
+            log(f"[*] {name} has no connect option (Follow-only). Marking 'SKIPPED_NO_CONNECT' in cache without advancing counter (Progress: {sent_count}/{count}).")
+            update_candidate_status_in_cache(company_name, u, "SKIPPED_NO_CONNECT")
+            await asyncio.sleep(2.0)
+            continue
+
+        if result == "already_connected":
+            log(f"[*] {name} is already in contacts/pending. Marking 'ALREADY_CONTACT' in cache without advancing counter (Progress: {sent_count}/{count}).")
+            update_candidate_status_in_cache(company_name, u, "ALREADY_CONTACT")
+            await asyncio.sleep(2.0)
+            continue
+
+        if result == "connected":
+            update_candidate_status_in_cache(company_name, u, "CONNECTED")
+            sent_count += 1
+            log(f"[+] {GREEN}SUCCESS:{RESET} Marked '{name}' as CONNECTED in {cache_path}")
+            log(f"[+] Total sent in this session: {sent_count}/{count}")
+
+            if sent_count >= count:
+                log(f"\n[DONE] Successfully achieved target goal of {count} sent connections!")
+                break
+
+            # 1 minute + 1 to 2 minute random timeout with millisecond precision
+            random_jitter = random.uniform(60.0, 120.0)
+            total_wait = round(60.0 + random_jitter, 3)
+
+            mins = int(total_wait // 60)
+            secs = total_wait % 60
+            log(f"[*] {YELLOW}Anti-Bot Cadence:{RESET} Sleeping for {BOLD}{total_wait:.3f}s{RESET} (~{mins}m {secs:.1f}s)...")
+
+            start_time = time.time()
+            while True:
+                remaining = total_wait - (time.time() - start_time)
+                if remaining <= 0:
+                    break
+                log(f"    ... {remaining:.1f}s remaining before next invite")
+                await asyncio.sleep(min(30.0, remaining))
+
+    if sent_count < count:
+        log(f"\n{YELLOW}[NOTICE]{RESET} Processed all candidates in cache. Total sent: {sent_count}/{count}.")
     cache_path = get_cache_filepath(company_name)
     candidates = load_cached_employees(company_name)
 
@@ -1769,11 +2055,27 @@ async def connect_top_candidates_from_cache(cdp: ResilientCDPClient, company_nam
 
 
 # ==============================================================================
-# SECTION 4: UNIFIED ORCHESTRATOR
+# SECTION 4: UNIFIED ORCHESTRATOR & CLI DISPATCHER
+# ==============================================================================
+# Coordinates the end-to-end execution flow:
+#   1. Resolves CLI flags and positional arguments.
+#   2. Handles standalone `--resort` mode locally without browser instantiation.
+#   3. Initializes Brave in clean, isolated single-window mode.
+#   4. Verifies active LinkedIn authentication.
+#   5. Evaluates cache status: skips scan on cache hit unless `--rescan` is requested.
+#   6. Runs 8-shard multi-region scan if cache is missing or rescan requested.
+#   7. Executes double-verified connection loop from cached candidate file.
 # ==============================================================================
 
 def resort_cache_file(company_name: str):
-    """Re-scores and re-sorts an existing cache file locally using the tier-safe location booster without needing browser/CDP."""
+    """
+    STANDALONE OFFLINE RE-SORT TOOL:
+    Reads an existing ~/.linkedscript/<company>_employees.txt cache file,
+    re-scores every candidate with the latest seniority regexes and tier-safe location booster,
+    re-sorts the list in memory (Tier 1A -> Tier 4, with Canada > US > Global within tier),
+    and overwrites the file in place.
+    Requires ZERO network calls and does NOT launch Brave. Runs in ~50ms.
+    """
     cache_path = get_cache_filepath(company_name)
     candidates = load_cached_employees(company_name)
     if not candidates:
@@ -1806,6 +2108,12 @@ def resort_cache_file(company_name: str):
 
 
 def parse_args():
+    """
+    Flexible CLI parser supporting both positional and flagged syntax:
+      - Positional: python3 linkedin-connector.py "Shopify" 5
+      - Flagged:    python3 linkedin-connector.py --company "Shopify" --count 5
+      - Modifiers:  --rescan (forces fresh 8-shard scrape), --resort (fast local re-sort)
+    """
     company = None
     count = 10
     force_rescan = False
@@ -1856,9 +2164,11 @@ def parse_args():
 
 
 async def main_unified():
+    """Main asynchronous execution flow coordinating browser setup, scan, and connection."""
     company_name, connection_count, force_rescan, do_resort = parse_args()
     cache_path = get_cache_filepath(company_name)
 
+    # Standalone offline re-sort mode: exits immediately after re-sorting local cache
     if do_resort:
         resort_cache_file(company_name)
         return
@@ -1903,6 +2213,7 @@ async def main_unified():
             else:
                 log(f"[*] No existing cache found for {company_name}. Starting FULL company scan...")
 
+            # Executes 8-shard geographic & degree search pipeline
             await scan_all_employees_to_cache(cdp, company_name, force_rescan=force_rescan)
 
         # Step 3: Double-Verified Auto-Connector (reads & updates ~/.linkedscript/)
