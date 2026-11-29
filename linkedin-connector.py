@@ -199,10 +199,103 @@ def load_known_statuses(company_name: str) -> Dict[str, str]:
     return known
 
 
+# Status precedence when merging duplicate profile entries in a TXT cache file
+STATUS_PRIORITY: Dict[str, int] = {
+    "CONNECTED": 5,
+    "ALREADY_CONTACT": 4,
+    "SKIPPED_EMAIL": 3,
+    "SKIPPED_NO_CONNECT": 2,
+    "ERROR": 1,
+    "PENDING": 0
+}
+
+
+def deduplicate_txt_cache_file(filepath: str) -> Tuple[int, int]:
+    """
+    Performs a full deduplication pass across a tab-separated employee cache file (.txt).
+    Deduplicates by:
+      1. Canonical normalized LinkedIn profile URL (`https://www.linkedin.com/in/<vanity>`), AND
+      2. Exact (Full Name + Base Headline) signature (in case a person has multiple vanity/ID URLs).
+    If a duplicate is found:
+      - Keeps the highest-ranked (first) position in the file.
+      - Preserves the highest-priority connection status (e.g. CONNECTED > ALREADY_CONTACT > SKIPPED > PENDING).
+      - Keeps the most detailed headline (e.g. with '| Location' attached).
+    Atomically rewrites the file if any duplicates or unnormalized URLs are found.
+    Returns: (unique_count, duplicates_removed_count)
+    """
+    if not os.path.exists(filepath):
+        return 0, 0
+
+    unique_entries: List[Dict[str, str]] = []
+    url_to_idx: Dict[str, int] = {}
+    name_hl_to_idx: Dict[str, int] = {}
+    duplicates_removed = 0
+
+    try:
+        with open(filepath, "r", encoding="utf-8") as f:
+            for line in f:
+                raw = line.strip()
+                if not raw or raw.startswith("#"):
+                    continue
+                parts = raw.split("\t")
+                if len(parts) < 3:
+                    continue
+
+                name = parts[0].replace("\t", " ").strip()
+                url = normalize_profile_url(parts[1].strip())
+                headline = parts[2].replace("\t", " ").strip()
+                status = (parts[3].strip() if len(parts) >= 4 else "PENDING").upper()
+
+                url_key = url.lower()
+                base_hl = headline.split("|")[0].strip().lower()
+                name_hl_key = f"{name.lower()}::{base_hl}" if (name and base_hl) else ""
+
+                existing_idx = url_to_idx.get(url_key)
+                if existing_idx is None and name_hl_key:
+                    existing_idx = name_hl_to_idx.get(name_hl_key)
+
+                if existing_idx is not None:
+                    duplicates_removed += 1
+                    existing = unique_entries[existing_idx]
+                    # Upgrade status if the duplicate record has a more advanced status
+                    if STATUS_PRIORITY.get(status, 0) > STATUS_PRIORITY.get(existing["status"], 0):
+                        existing["status"] = status
+                    # Keep the richer headline (e.g. with location suffix)
+                    if len(headline) > len(existing["headline"]):
+                        existing["headline"] = headline
+                else:
+                    idx = len(unique_entries)
+                    unique_entries.append({
+                        "name": name,
+                        "url": url,
+                        "headline": headline,
+                        "status": status
+                    })
+                    url_to_idx[url_key] = idx
+                    if name_hl_key:
+                        name_hl_to_idx[name_hl_key] = idx
+
+        tmp_filepath = filepath + ".dedup.tmp"
+        with open(tmp_filepath, "w", encoding="utf-8") as f:
+            f.write("# Full Name\tLinkedIn URL\tHeadline\tStatus\n")
+            for item in unique_entries:
+                f.write(f"{item['name']}\t{item['url']}\t{item['headline']}\t{item['status']}\n")
+        os.replace(tmp_filepath, filepath)
+    except Exception as e:
+        log(f"[-] Warning: Could not deduplicate cache file {filepath}: {e}")
+
+    return len(unique_entries), duplicates_removed
+
+
 def load_cached_employees(company_name: str) -> List[Dict[str, Any]]:
     cache_path = get_cache_filepath(company_name)
     if not os.path.exists(cache_path):
         return []
+
+    # Run deduplication pass across the cache file before loading
+    _, dups = deduplicate_txt_cache_file(cache_path)
+    if dups > 0:
+        log(f"[*] Deduplication pass removed {dups} duplicate entry/entries from {cache_path}")
 
     candidates = []
     try:
@@ -232,7 +325,7 @@ def load_cached_employees(company_name: str) -> List[Dict[str, Any]]:
 
 
 def save_employees_to_txt(filepath: str, candidates: List[Dict[str, Any]]):
-    """Atomically writes candidates to a clean 4-column tab-separated text file via temporary file replacement."""
+    """Atomically writes candidates to a clean 4-column tab-separated text file and runs a final deduplication pass."""
     os.makedirs(os.path.dirname(os.path.abspath(filepath)), exist_ok=True)
     tmp_filepath = filepath + ".tmp"
     with open(tmp_filepath, "w", encoding="utf-8") as f:
@@ -249,6 +342,7 @@ def save_employees_to_txt(filepath: str, candidates: List[Dict[str, Any]]):
             status = c.get("status", "PENDING").strip()
             f.write(f"{name}\t{url}\t{display_headline}\t{status}\n")
     os.replace(tmp_filepath, filepath)
+    deduplicate_txt_cache_file(filepath)
 
 
 def update_candidate_status_in_cache(company_name: str, candidate_url: str, new_status: str):
@@ -1536,6 +1630,8 @@ async def scan_all_employees_to_cache(
     if candidate_list:
         save_employees_to_txt(sorted_tmp_path, candidate_list)
         shutil.copyfile(sorted_tmp_path, final_cache_path)
+        unique_cnt, dups_removed = deduplicate_txt_cache_file(final_cache_path)
+        log(f"[{GREEN}✓{RESET}] Final TXT cache deduplication pass complete: {unique_cnt} unique profiles verified ({dups_removed} duplicate(s) removed).")
 
     if not interrupted and os.path.exists(raw_tmp_path):
         try:
