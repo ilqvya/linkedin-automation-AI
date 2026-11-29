@@ -108,4 +108,4 @@ python3 linkedin-connector.py "Shopify" --status
   * `ALREADY_CONTACT`: Already a 1st-degree contact or pending invite (skipped without advancing your target counter).
   * `SKIPPED_EMAIL`: Profile requires entering an email address (skipped without advancing your target counter).
   * `SKIPPED_NO_CONNECT`: Follow-only / restricted profile with no Connect option (skipped without advancing your target counter).
-* **Anti-Bot Cadence:** Waits **1 minute (60s) + 1 to 2 minutes randomized timeout** with millisecond precision (`120.000s`–`180.000s`) between verified invitations.
+* **Anti-Bot Cadence:** Waits a **randomized 3 to 15 minutes timeout in milliseconds** (`180,000ms`–`900,000ms` / `180.000s`–`900.000s`) between verified invitations.

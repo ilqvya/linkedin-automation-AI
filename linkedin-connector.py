@@ -38,7 +38,7 @@ Architecture & Core Design Principles:
    - Bypasses the 2-step 'How do you know [Name]?' prompt by auto-selecting 'Other'.
    - Clicks 'Send without a note' to avoid awkward generic note templates.
    - Verifies invite arrival live on https://www.linkedin.com/mynetwork/invitation-manager/sent/.
-   - Cadence: 1 minute (60s) base pause + 1 to 2 minutes randomized jitter (120s - 180s total).
+   - Cadence: Random 3 to 15 minutes timeout with millisecond precision (180,000ms - 900,000ms / 180.000s - 900.000s).
 
 File Formats:
 -------------
@@ -1819,8 +1819,8 @@ async def scan_all_employees_to_cache(
 #    LinkedIn frequently prompts users with 'How do you know [Name]?' (with options: Colleague,
 #    Classmate, Other). The engine automatically clicks 'Other' and proceeds to 'Connect'.
 # 4. Anti-Bot Human Cadence:
-#    Enforces a mandatory 60s base sleep + 60s to 120s randomized timeout with millisecond precision
-#    (120s - 180s total wait per connection), simulating deliberate human interaction.
+#    Enforces a mandatory 3 to 15 minutes randomized timeout in milliseconds (180,000ms - 900,000ms /
+#    180.000s - 900.000s total wait per connection), simulating natural human interaction.
 # ==============================================================================
 
 def clean_person_name(raw_name: str) -> Tuple[str, str]:
@@ -2247,7 +2247,7 @@ async def connect_top_candidates_from_cache(
       - ALREADY_CONTACT: Already 1st-degree or pending.
       - SKIPPED_EMAIL: Requires private email.
       - SKIPPED_NO_CONNECT: Follow-only profile.
-    Cadence: 1 minute (60s) base pause + 1 to 2 minutes randomized jitter per invite.
+    Cadence: Random 3 to 15 minutes timeout in milliseconds (180,000ms - 900,000ms) per invite.
     """
     cache_path = get_cache_filepath(company_name)
     candidates = load_cached_employees(company_name)
@@ -2299,7 +2299,7 @@ async def connect_top_candidates_from_cache(
         log(f"Eligible Pool (Score >= {IMPORTANT_MIN_SCORE}): {len(eligible_candidates)} total | {target_count} CONNECTION NO SENT to connect | {low_score_skipped} skipped (< {IMPORTANT_MIN_SCORE})")
     else:
         log(f"Goal: Send {target_count} NEW invitations (updates 5th column in cache)")
-    log(f"Cadence: 1 minute + 1-2m randomized timeout (ms precision)")
+    log(f"Cadence: Random 3-15m timeout in milliseconds (180,000ms - 900,000ms)")
     log(f"=======================================================")
 
     if important_only and target_count == 0:
@@ -2387,13 +2387,13 @@ async def connect_top_candidates_from_cache(
                 log(f"\n[DONE] Successfully achieved target goal of {sent_count} sent connections!")
                 break
 
-            # 1 minute + 1 to 2 minute random timeout with millisecond precision
-            random_jitter = random.uniform(60.0, 120.0)
-            total_wait = round(60.0 + random_jitter, 3)
+            # Random 3 to 15 minute timeout in milliseconds (180,000ms to 900,000ms)
+            wait_ms = random.randint(180_000, 900_000)
+            total_wait = wait_ms / 1000.0
 
             mins = int(total_wait // 60)
             secs = total_wait % 60
-            log(f"[*] {YELLOW}Anti-Bot Cadence:{RESET} Sleeping for {BOLD}{total_wait:.3f}s{RESET} (~{mins}m {secs:.1f}s)...")
+            log(f"[*] {YELLOW}Anti-Bot Cadence:{RESET} Sleeping for {BOLD}{wait_ms}ms{RESET} ({total_wait:.3f}s / ~{mins}m {secs:.1f}s)...")
 
             start_time = time.time()
             while True:
@@ -2652,7 +2652,7 @@ async def main_unified():
     print(f"• Target Company: {BOLD}{company_name}{RESET}")
     print(f"• Mode: {BOLD}{mode_str}{RESET}")
     print(f"• Persistent Cache File: {CYAN}{cache_path}{RESET}")
-    print(f"• Cadence: 1 minute + 1-2m randomized timeout (ms precision)")
+    print(f"• Cadence: Random 3-15m timeout in milliseconds (180,000ms - 900,000ms)")
     print(f"• Strict Safeguard: Single Window / Single Tab")
     print(f"• Verification: Sent Invitations dashboard check\n")
 
