@@ -43,7 +43,7 @@ Architecture & Core Design Principles:
 File Formats:
 -------------
 ~/.linkedscript/<company_name>_employees.txt
-  Tab-Separated Values (TSV): Full Name \t LinkedIn URL \t Headline \t Status
+  Tab-Separated Values (TSV, 5 Columns): Full Name \t LinkedIn URL \t Headline \t Location \t Status
   Status values: CONNECTION NO SENT, CONNECTION SENT, ALREADY_CONTACT, SKIPPED_EMAIL, SKIPPED_NO_CONNECT
 """
 
@@ -130,7 +130,7 @@ def normalize_profile_url(url: str) -> str:
 
 # ==============================================================================
 # GLOBAL STATE & TXT CACHE FILE MANAGEMENT (~/.linkedscript/<company>_employees.txt)
-# Format: Name \t URL \t Headline \t Status
+# Format (5-Column TSV): Full Name \t LinkedIn URL \t Headline \t Location \t Status
 # ==============================================================================
 
 def load_global_state() -> Dict[str, Any]:
@@ -194,15 +194,16 @@ STATUS_PRIORITY: Dict[str, int] = {
 
 def deduplicate_txt_cache_file(filepath: str) -> Tuple[int, int]:
     """
-    Performs a full deduplication pass across a tab-separated employee cache file (.txt).
+    Performs a full deduplication pass across a 5-column tab-separated employee cache file (.txt):
+      Columns: Full Name \t LinkedIn URL \t Headline \t Location \t Status
     Deduplicates by:
       1. Canonical normalized LinkedIn profile URL (`https://www.linkedin.com/in/<vanity>`), AND
-      2. Exact (Full Name + Base Headline) signature (in case a person has multiple vanity/ID URLs).
+      2. Exact (Full Name + Headline) signature (in case a person has multiple vanity/ID URLs).
     If a duplicate is found:
       - Keeps the highest-ranked (first) position in the file.
-      - Preserves the highest-priority connection status (e.g. CONNECTION SENT > ALREADY_CONTACT > SKIPPED > CONNECTION NO SENT).
-      - Keeps the most detailed headline (e.g. with '| Location' attached).
-    Atomically rewrites the file if any duplicates or unnormalized URLs are found.
+      - Preserves the highest-priority connection status (CONNECTION SENT > ALREADY_CONTACT > SKIPPED > CONNECTION NO SENT).
+      - Preserves the more detailed location and headline strings.
+    Atomically rewrites the file.
     Returns: (unique_count, duplicates_removed_count)
     """
     if not os.path.exists(filepath):
@@ -220,17 +221,17 @@ def deduplicate_txt_cache_file(filepath: str) -> Tuple[int, int]:
                 if not raw or raw.startswith("#"):
                     continue
                 parts = raw.split("\t")
-                if len(parts) < 3:
+                if len(parts) < 5:
                     continue
 
                 name = parts[0].replace("\t", " ").strip()
                 url = normalize_profile_url(parts[1].strip())
                 headline = parts[2].replace("\t", " ").strip()
-                status = (parts[3].strip() if len(parts) >= 4 else "CONNECTION NO SENT").upper()
+                location = parts[3].replace("\t", " ").strip()
+                status = parts[4].strip().upper() or "CONNECTION NO SENT"
 
                 url_key = url.lower()
-                base_hl = headline.split("|")[0].strip().lower()
-                name_hl_key = f"{name.lower()}::{base_hl}" if (name and base_hl) else ""
+                name_hl_key = f"{name.lower()}::{headline.lower()}" if (name and headline) else ""
 
                 existing_idx = url_to_idx.get(url_key)
                 if existing_idx is None and name_hl_key:
@@ -239,10 +240,10 @@ def deduplicate_txt_cache_file(filepath: str) -> Tuple[int, int]:
                 if existing_idx is not None:
                     duplicates_removed += 1
                     existing = unique_entries[existing_idx]
-                    # Upgrade status if the duplicate record has a more advanced status
                     if STATUS_PRIORITY.get(status, 0) > STATUS_PRIORITY.get(existing["status"], 0):
                         existing["status"] = status
-                    # Keep the richer headline (e.g. with location suffix)
+                    if len(location) > len(existing["location"]):
+                        existing["location"] = location
                     if len(headline) > len(existing["headline"]):
                         existing["headline"] = headline
                 else:
@@ -251,6 +252,7 @@ def deduplicate_txt_cache_file(filepath: str) -> Tuple[int, int]:
                         "name": name,
                         "url": url,
                         "headline": headline,
+                        "location": location,
                         "status": status
                     })
                     url_to_idx[url_key] = idx
@@ -259,9 +261,9 @@ def deduplicate_txt_cache_file(filepath: str) -> Tuple[int, int]:
 
         tmp_filepath = filepath + ".dedup.tmp"
         with open(tmp_filepath, "w", encoding="utf-8") as f:
-            f.write("# Full Name\tLinkedIn URL\tHeadline\tStatus\n")
+            f.write("# Full Name\tLinkedIn URL\tHeadline\tLocation\tStatus\n")
             for item in unique_entries:
-                f.write(f"{item['name']}\t{item['url']}\t{item['headline']}\t{item['status']}\n")
+                f.write(f"{item['name']}\t{item['url']}\t{item['headline']}\t{item['location']}\t{item['status']}\n")
         os.replace(tmp_filepath, filepath)
     except Exception as e:
         log(f"[-] Warning: Could not deduplicate cache file {filepath}: {e}")
@@ -287,15 +289,17 @@ def load_cached_employees(company_name: str) -> List[Dict[str, Any]]:
                 if not line or line.startswith("#"):
                     continue
                 parts = line.split("\t")
-                if len(parts) >= 3:
+                if len(parts) >= 5:
                     name = parts[0].strip()
                     url = normalize_profile_url(parts[1].strip())
                     headline = parts[2].strip()
-                    status = (parts[3].strip() if len(parts) >= 4 else "CONNECTION NO SENT").upper()
+                    location = parts[3].strip()
+                    status = parts[4].strip().upper() or "CONNECTION NO SENT"
                     candidates.append({
                         "name": name,
                         "url": url,
                         "headline": headline,
+                        "location": location,
                         "status": status,
                         "target_company": company_name
                     })
@@ -307,28 +311,24 @@ def load_cached_employees(company_name: str) -> List[Dict[str, Any]]:
 
 
 def save_employees_to_txt(filepath: str, candidates: List[Dict[str, Any]]):
-    """Atomically writes candidates to a clean 4-column tab-separated text file and runs a final deduplication pass."""
+    """Atomically writes candidates to a clean 5-column tab-separated text file and runs a final deduplication pass."""
     os.makedirs(os.path.dirname(os.path.abspath(filepath)), exist_ok=True)
     tmp_filepath = filepath + ".tmp"
     with open(tmp_filepath, "w", encoding="utf-8") as f:
-        f.write("# Full Name\tLinkedIn URL\tHeadline\tStatus\n")
+        f.write("# Full Name\tLinkedIn URL\tHeadline\tLocation\tStatus\n")
         for c in candidates:
             name = c.get("name", "Unknown").replace("\t", " ").replace("\n", " ").strip()
             url = normalize_profile_url(c.get("url", "").strip())
             headline = c.get("headline", "").replace("\t", " ").replace("\n", " ").strip()
-            loc = c.get("location", "").replace("\t", " ").replace("\n", " ").strip()
-            if loc and loc.lower() not in headline.lower():
-                display_headline = f"{headline} | {loc}"
-            else:
-                display_headline = headline
+            location = c.get("location", "").replace("\t", " ").replace("\n", " ").strip()
             status = c.get("status", "CONNECTION NO SENT").strip().upper()
-            f.write(f"{name}\t{url}\t{display_headline}\t{status}\n")
+            f.write(f"{name}\t{url}\t{headline}\t{location}\t{status}\n")
     os.replace(tmp_filepath, filepath)
     deduplicate_txt_cache_file(filepath)
 
 
 def update_candidate_status_in_cache(company_name: str, candidate_url: str, new_status: str):
-    """Updates candidate status in ~/.linkedscript/<company>_employees.txt and global state."""
+    """Updates candidate status (5th column) in ~/.linkedscript/<company>_employees.txt and global state."""
     save_global_state(candidate_url, new_status)
     cache_path = get_cache_filepath(company_name)
     if not os.path.exists(cache_path):
@@ -346,13 +346,14 @@ def update_candidate_status_in_cache(company_name: str, candidate_url: str, new_
                     continue
 
                 parts = raw.split("\t")
-                if len(parts) >= 3:
+                if len(parts) >= 5:
                     name = parts[0].strip()
                     url = normalize_profile_url(parts[1].strip())
                     headline = parts[2].strip()
+                    location = parts[3].strip()
 
                     if url.lower() == clean_target:
-                        updated_lines.append(f"{name}\t{url}\t{headline}\t{new_status}\n")
+                        updated_lines.append(f"{name}\t{url}\t{headline}\t{location}\t{new_status}\n")
                     else:
                         updated_lines.append(line if line.endswith("\n") else line + "\n")
                 else:
@@ -2037,10 +2038,9 @@ IMPORTANT_MIN_SCORE = 720
 
 
 def score_cached_candidate(c: Dict[str, Any], company_name: str) -> Tuple[bool, int, str]:
-    """Evaluates a cached candidate dictionary and returns (is_valid, score, tier_name)."""
+    """Evaluates a cached candidate dictionary using its dedicated headline and location columns."""
     full_hl = c.get("headline", "")
-    hl_parts = [p.strip() for p in full_hl.split("|") if p.strip()]
-    raw_loc = hl_parts[-1] if len(hl_parts) > 1 else ""
+    raw_loc = c.get("location", "")
     return calculate_smart_score(
         c.get("name", ""),
         full_hl,
@@ -2260,11 +2260,7 @@ def resort_cache_file(company_name: str):
 
     for c in candidates:
         full_hl = c.get("headline", "")
-        hl_parts = [p.strip() for p in full_hl.split("|") if p.strip()]
-        # Extract trailing location segment if pipe-delimited, while preserving the full headline
-        # so multi-pipe titles (e.g. "Shopify | Product Manager | User Research | Toronto, Canada")
-        # never lose their role keywords after the first pipe!
-        raw_loc = hl_parts[-1] if len(hl_parts) > 1 else ""
+        raw_loc = c.get("location", "")
         is_valid, score, tier_name = calculate_smart_score(
             c.get("name", ""),
             full_hl,
@@ -2293,7 +2289,8 @@ def resort_cache_file(company_name: str):
     print(f"[{GREEN}OK{RESET}] Re-sorted {len(valid_candidates)} employees and saved to {cache_path}\n")
     print("Top 15 candidates after location-prioritized re-sort:")
     for i, c in enumerate(valid_candidates[:15], 1):
-        print(f"  {i}. [{c.get('tier', 'Unknown')} | Score {c.get('score', 0)} | {c.get('status', 'CONNECTION NO SENT')}] {c.get('name')} — {c.get('headline', '')[:65]}")
+        loc_disp = f" [{c.get('location')}]" if c.get("location") else ""
+        print(f"  {i}. [{c.get('tier', 'Unknown')} | Score {c.get('score', 0)} | {c.get('status', 'CONNECTION NO SENT')}] {c.get('name')}{loc_disp} — {c.get('headline', '')[:60]}")
 
 
 def show_cache_status(company_name: str):
@@ -2320,8 +2317,7 @@ def show_cache_status(company_name: str):
         status_counts[st] = status_counts.get(st, 0) + 1
 
         full_hl = c.get("headline", "")
-        hl_parts = [p.strip() for p in full_hl.split("|") if p.strip()]
-        raw_loc = hl_parts[-1] if len(hl_parts) > 1 else ""
+        raw_loc = c.get("location", "")
         _, score, tier_name = calculate_smart_score(
             c.get("name", ""), full_hl, full_hl, company_name, enforced_company_facet=True, location=raw_loc
         )

@@ -95,15 +95,15 @@ python3 linkedin-connector.py "Shopify" --status
 | **Tier 4** | **Other Verified Employees** | **200** | Other active company employees |
 
 ### Stage 3: Persistent Cache (`~/.linkedscript/`) & Double-Verified Connector
-* Sorted employee lists are stored in `~/.linkedscript/<company_name>_employees.txt` as a 4-column Tab-Separated file (TSV):
+* Sorted employee lists are stored in `~/.linkedscript/<company_name>_employees.txt` as a **5-column Tab-Separated file (TSV)** with a dedicated **`Location`** column:
   ```text
-  # Full Name	LinkedIn URL	Headline	Status
-  Tuesday Laporte	https://www.linkedin.com/in/tuesday-laporte-09955765	Head of Talent Acquisition, GTM & Support at Shopify	CONNECTION NO SENT
-  Ben Baker-Ostiguy	https://www.linkedin.com/in/benjaminbaker-ostiguy	Senior Recruiter @ Shopify	CONNECTION SENT
-  John Smith	https://www.linkedin.com/in/johnsmith	Technical Recruiter at Shopify	SKIPPED_EMAIL
-  Alex Brown	https://www.linkedin.com/in/alexbrown	Staff Engineer at Shopify	ALREADY_CONTACT
+  # Full Name	LinkedIn URL	Headline	Location	Status
+  Tuesday Laporte	https://www.linkedin.com/in/tuesday-laporte-09955765	Head of Talent Acquisition, GTM & Support at Shopify	Toronto, Ontario, Canada	CONNECTION NO SENT
+  Ben Baker-Ostiguy	https://www.linkedin.com/in/benjaminbaker-ostiguy	Senior Recruiter @ Shopify	Montreal, Quebec, Canada	CONNECTION SENT
+  John Smith	https://www.linkedin.com/in/johnsmith	Technical Recruiter at Shopify	Seattle, Washington, United States	SKIPPED_EMAIL
+  Alex Brown	https://www.linkedin.com/in/alexbrown	Staff Engineer at Shopify	London, United Kingdom	ALREADY_CONTACT
   ```
-* **4th Column Live Statuses:**
+* **5th Column Live Statuses:**
   * `CONNECTION NO SENT`: Queued for connection (invitation not sent yet).
   * `CONNECTION SENT`: Invite sent ("Send without a note") and double-verified in `https://www.linkedin.com/mynetwork/invitation-manager/sent/`.
   * `ALREADY_CONTACT`: Already a 1st-degree contact or pending invite (skipped without advancing your target counter).
