@@ -1,8 +1,0 @@
-__pycache__/
-*.py[cod]
-*$py.class
-*.swp
-*.swo
-.DS_Store
-data/*.log
-data/connect_state.json

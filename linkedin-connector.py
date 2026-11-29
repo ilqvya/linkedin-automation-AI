@@ -11,9 +11,9 @@ File Format: ~/.linkedscript/<company_name>_employees.txt
   Status values: PENDING, CONNECTED, ALREADY_CONTACT, SKIPPED_EMAIL, SKIPPED_NO_CONNECT
 
 Usage:
-  python3 run.py <company_name> <number_of_connections> [--rescan]
-  python3 run.py "Shopify" 5
-  python3 run.py --company "Shopify" --count 10 --rescan
+  python3 linkedin-connector.py <company_name> <number_of_connections> [--rescan]
+  python3 linkedin-connector.py "Shopify" 5
+  python3 linkedin-connector.py --company "Shopify" --count 10 --rescan
 """
 
 import os
@@ -46,12 +46,9 @@ CDP_BASE_URL = f"http://127.0.0.1:{CDP_PORT}"
 CACHE_DIR = os.path.expanduser("~/.linkedscript")
 os.makedirs(CACHE_DIR, exist_ok=True)
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DATA_DIR = os.path.join(BASE_DIR, "data")
-os.makedirs(DATA_DIR, exist_ok=True)
-STATE_FILE = os.path.join(DATA_DIR, "connect_state.json")
+STATE_FILE = os.path.join(CACHE_DIR, "connect_state.json")
 LEGACY_STATE_FILE = os.path.expanduser("~/linkedin_connect_state.json")
-LOG_FILE = os.path.join(DATA_DIR, "automation.log")
+LOG_FILE = os.path.join(CACHE_DIR, "automation.log")
 
 # ANSI Colors
 GREEN = "\033[92m"
@@ -1646,11 +1643,11 @@ def parse_args():
     if not company:
         print(f"\n{BOLD}{RED}[ERROR] Missing company name argument.{RESET}")
         print(f"\n{BOLD}Usage:{RESET}")
-        print("  python3 run.py <company_name> <number_of_connections> [--rescan]")
-        print("  python3 run.py --company <company_name> --count <number_of_connections>")
+        print("  python3 linkedin-connector.py <company_name> <number_of_connections> [--rescan]")
+        print("  python3 linkedin-connector.py --company <company_name> --count <number_of_connections>")
         print(f"\n{BOLD}Examples:{RESET}")
-        print('  python3 run.py "Shopify" 5')
-        print('  python3 run.py "Mozilla" 10 --rescan\n')
+        print('  python3 linkedin-connector.py "Shopify" 5')
+        print('  python3 linkedin-connector.py "Mozilla" 10 --rescan\n')
         sys.exit(1)
 
     return company, count, force_rescan
@@ -1693,7 +1690,7 @@ async def main_unified():
             log(f"[{GREEN}CACHE HIT{RESET}] Found existing employee file: {cache_path}")
             log(f"[*] Total in cache: {len(existing)} | Pending: {pending_count} | Connected: {connected_count}")
             log(f"[*] Skipping scan. Proceeding directly to connection loop from cache.")
-            log(f"    (To force a new full scan, pass the --rescan flag: python3 run.py '{company_name}' {connection_count} --rescan)\n")
+            log(f"    (To force a new full scan, pass the --rescan flag: python3 linkedin-connector.py '{company_name}' {connection_count} --rescan)\n")
         else:
             if force_rescan and has_cache:
                 log(f"[*] Flag --rescan provided. Re-scanning all employees for {company_name} (preserving historical statuses)...")
