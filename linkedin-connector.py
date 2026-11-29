@@ -787,7 +787,7 @@ def calculate_smart_score(
     active_role_text = f"{hl_lower} {current_str}"
 
     base_score = 200
-    tier_name = "Employee"
+    tier_name = "Tier 4: Verified Employee"
 
     # ==========================================================================
     # TIER 1: TALENT & RECRUITING (Smart Seniority Breakdown)
@@ -802,7 +802,7 @@ def calculate_smart_score(
         "global head of talent"
     ]):
         base_score = 2000
-        tier_name = "Executive Talent Leader"
+        tier_name = "Tier 1A: Executive Talent Leader"
 
     elif has_any(active_role_text, [
         "recruiting manager", "recruitment manager", "talent acquisition manager", "ta manager",
@@ -812,7 +812,7 @@ def calculate_smart_score(
         "principal technical recruiter", "recruiting lead", "lead talent partner"
     ]):
         base_score = 1750
-        tier_name = "Lead / Manager Recruiter"
+        tier_name = "Tier 1B: Lead / Manager Recruiter"
 
     elif has_any(active_role_text, [
         "senior technical recruiter", "sr. technical recruiter", "sr technical recruiter",
@@ -821,7 +821,7 @@ def calculate_smart_score(
         "senior engineering recruiter", "senior r&d recruiter"
     ]):
         base_score = 1600
-        tier_name = "Senior Technical Recruiter"
+        tier_name = "Tier 1C: Senior Technical Recruiter"
 
     elif has_any(active_role_text, [
         "technical recruiter", "engineering recruiter", "r&d recruiter", "recruiter",
@@ -829,7 +829,7 @@ def calculate_smart_score(
         "talent acquisition specialist", "talent acquisition", "talent partner", "recruiting partner"
     ]):
         base_score = 1400
-        tier_name = "Technical Recruiter"
+        tier_name = "Tier 1D: Technical Recruiter"
 
     elif has_any(active_role_text, [
         "lead sourcer", "senior sourcer", "technical sourcer", "talent sourcer", "sourcer",
@@ -837,7 +837,7 @@ def calculate_smart_score(
         "hr manager", "people experience", "talent operations"
     ]) or has_word(active_role_text, "hr") or (has_word(active_role_text, "talent") and f"@{co_lower}" in active_role_text.replace(" ", "")):
         base_score = 1250
-        tier_name = "Sourcer / People Partner"
+        tier_name = "Tier 1E: Sourcer / People Partner"
 
     # ==========================================================================
     # TIER 2: EXECUTIVE LEADERSHIP & PRODUCT MANAGEMENT
@@ -847,14 +847,14 @@ def calculate_smart_score(
         "chief product officer", "co-founder", "cofounder", "founder"
     ]):
         base_score = 1150
-        tier_name = "Founder / CEO / CTO"
+        tier_name = "Tier 2A: Founder / CEO / CTO"
 
     elif has_any(active_role_text, [
         "vp of product", "vp, product", "vp product", "vice president of product", "head of product",
         "director of product", "director, product", "director of product management"
     ]):
         base_score = 1050
-        tier_name = "Product Executive"
+        tier_name = "Tier 2B: Product Executive"
 
     elif has_any(active_role_text, [
         "principal product manager", "lead product manager", "group product manager",
@@ -862,13 +862,13 @@ def calculate_smart_score(
         "sr product manager", "lead technical product manager", "senior technical product manager"
     ]):
         base_score = 950
-        tier_name = "Senior / Lead Product Manager"
+        tier_name = "Tier 2C: Senior / Lead Product Manager"
 
     elif has_any(active_role_text, [
         "product manager", "technical product manager", "product lead", "associate product manager"
     ]) or has_word(active_role_text, "pm"):
         base_score = 850
-        tier_name = "Product Manager"
+        tier_name = "Tier 2D: Product Manager"
 
     # ==========================================================================
     # TIER 3: ENGINEERING MANAGEMENT, ARCHITECTS & SENIOR TECH
@@ -878,7 +878,7 @@ def calculate_smart_score(
         "head of engineering", "director of engineering", "director, engineering", "director of software engineering"
     ]):
         base_score = 780
-        tier_name = "Engineering Director / VP"
+        tier_name = "Tier 3A: Engineering Director / VP"
 
     elif has_any(active_role_text, [
         "senior engineering manager", "sr. engineering manager", "engineering manager",
@@ -886,7 +886,7 @@ def calculate_smart_score(
         "software development manager", "engineering lead", "tech lead manager"
     ]) or has_word(active_role_text, "em"):
         base_score = 720
-        tier_name = "Engineering Manager"
+        tier_name = "Tier 3B: Engineering Manager"
 
     elif has_any(active_role_text, [
         "chief architect", "principal architect", "software architect", "solutions architect",
@@ -895,7 +895,7 @@ def calculate_smart_score(
         "principal engineer", "principal software engineer", "principal developer"
     ]):
         base_score = 650
-        tier_name = "Architect / Staff Engineer"
+        tier_name = "Tier 3C: Architect / Staff Engineer"
 
     elif has_any(active_role_text, [
         "senior software engineer", "sr. software engineer", "sr software engineer",
@@ -903,7 +903,7 @@ def calculate_smart_score(
         "sr. engineer", "sr engineer", "lead developer", "lead engineer", "lead software engineer"
     ]):
         base_score = 580
-        tier_name = "Senior Engineer"
+        tier_name = "Tier 3D: Senior Software Engineer"
 
     elif has_any(active_role_text, [
         "software engineer", "software developer", "developer", "backend engineer",
@@ -911,11 +911,11 @@ def calculate_smart_score(
         "machine learning engineer", "data engineer", "security engineer", "devops engineer"
     ]):
         base_score = 450
-        tier_name = "Software Engineer"
+        tier_name = "Tier 3E: Software Engineer"
 
     else:
         base_score = 200
-        tier_name = "Employee"
+        tier_name = "Tier 4: Verified Employee"
 
     # Intra-tier location booster (Vancouver/BC: +15, Canada: +10, US: +5, Global: +0)
     loc_boost, loc_label = get_location_boost(location, headline, full_text)
