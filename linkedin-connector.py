@@ -2336,6 +2336,7 @@ async def connect_top_candidates_from_cache(
     sent_count = 0
     skipped_in_session = 0
     candidate_idx = 0
+    halted_by_limit = False
     dynamic_pool_mode = (important_only or connect_all) and requested_count is None
 
     while sent_count < target_count and candidate_idx < len(eligible_candidates):
@@ -2371,6 +2372,7 @@ async def connect_top_candidates_from_cache(
             result = "exception"
 
         if result == "weekly_limit":
+            halted_by_limit = True
             log(f"{RED}[ABORT]{RESET} Halting immediately due to LinkedIn weekly invitation limit.")
             break
 
@@ -2431,11 +2433,202 @@ async def connect_top_candidates_from_cache(
                 log(f"    ... {remaining:.1f}s remaining before next invite")
                 await asyncio.sleep(min(30.0, remaining))
 
-    if sent_count < target_count:
+    if halted_by_limit:
+        log(f"\n{YELLOW}[HALTED]{RESET} Stopped due to LinkedIn weekly invitation limit. Total sent before limit: {sent_count} (Skipped during session: {skipped_in_session}).")
+    elif sent_count < target_count:
         log(f"\n[{GREEN}DONE{RESET}] Processed all available candidates in cache. Total sent: {sent_count} (Skipped during session: {skipped_in_session}).")
     elif dynamic_pool_mode and skipped_in_session > 0:
         pool_label = f"important candidates (Score >= {IMPORTANT_MIN_SCORE})" if (important_only and not connect_all) else "candidates (--all)"
         log(f"\n[{GREEN}DONE{RESET}] Processed all {pool_label}: {sent_count} CONNECTION SENT, {skipped_in_session} skipped.")
+
+
+async def withdraw_old_sent_invitations(cdp: ResilientCDPClient) -> int:
+    """
+    Navigates to https://www.linkedin.com/mynetwork/invitation-manager/sent/,
+    scrolls through the entire Sent Invitations list to load all pending invites,
+    and automatically withdraws (unsends) all invitations that have been ignored
+    for 1 month or longer (e.g. 'Sent 1 month ago', 'Sent X months ago', 'Sent 4+ weeks ago', 'Sent X year(s) ago').
+    Returns the total number of withdrawn invitations.
+    """
+    log(f"\n=======================================================")
+    log(f"Sent Invitations Cleanup: Withdrawing Invites >= 1 Month Old")
+    log(f"Dashboard: https://www.linkedin.com/mynetwork/invitation-manager/sent/")
+    log(f"=======================================================\n")
+
+    await cdp.navigate("https://www.linkedin.com/mynetwork/invitation-manager/sent/", wait_sec=4.0)
+
+    # 1. Scroll down progressively until all sent invitations are loaded into the DOM
+    prev_count = 0
+    stable_rounds = 0
+    for scroll_round in range(1, 45):
+        curr_count = await cdp.eval("""
+        (() => {
+            window.scrollTo(0, document.body.scrollHeight);
+            document.querySelectorAll('*').forEach(el => {
+                if (el.scrollHeight > el.clientHeight + 50) {
+                    el.scrollTop = el.scrollHeight;
+                }
+            });
+            const loadMore = Array.from(document.querySelectorAll('button, a, div[role="button"]')).find(
+                el => /load more|show more/i.test((el.innerText || '').trim())
+            );
+            if (loadMore) loadMore.click();
+
+            const main = document.querySelector('main') || document.body;
+            const withdrawBtns = Array.from(main.querySelectorAll('a, button, div[role="button"]')).filter(
+                el => (el.innerText || '').trim().toLowerCase() === 'withdraw'
+            );
+            return withdrawBtns.length;
+        })()
+        """) or 0
+
+        if curr_count == prev_count:
+            stable_rounds += 1
+            if stable_rounds >= 3:
+                break
+        else:
+            stable_rounds = 0
+            prev_count = curr_count
+
+        await asyncio.sleep(1.1)
+
+    # 2. Inspect all loaded cards and collect those aged >= 1 month (or >= 4 weeks / >= 1 year)
+    old_invites = await cdp.eval("""
+    (() => {
+        const main = document.querySelector('main') || document.body;
+        const withdrawBtns = Array.from(main.querySelectorAll('a, button, div[role="button"]')).filter(
+            el => (el.innerText || '').trim().toLowerCase() === 'withdraw'
+        );
+        const oldAgeRe = /\\bSent\\s+(?:\\d+\\s+months?|\\d+\\s+years?|[4-9]\\d*\\s+weeks?|\\d{2,}\\s+weeks?)\\s+ago\\b/i;
+        const matches = [];
+        const seenHrefs = new Set();
+
+        for (const btn of withdrawBtns) {
+            let p = btn;
+            for (let i = 0; i < 6; i++) {
+                if (p.parentElement && p.parentElement.querySelector('a[href*="/in/"]')) {
+                    p = p.parentElement;
+                    break;
+                }
+                if (p.parentElement) p = p.parentElement;
+            }
+            const a = p.querySelector('a[href*="/in/"]');
+            const href = a ? a.href.split('?')[0] : '';
+            if (!href || seenHrefs.has(href)) continue;
+
+            const rawLines = (p.innerText || '').split('\\n').map(l => l.trim()).filter(Boolean);
+            const fullText = rawLines.join(' ');
+            const ageMatch = fullText.match(/\\b(Sent\\s+[^W]+?\\s+ago)\\b/i);
+            const ageStr = ageMatch ? ageMatch[1].trim() : '';
+
+            if (oldAgeRe.test(fullText)) {
+                seenHrefs.add(href);
+                const name = rawLines[0] || 'Unknown';
+                const headline = rawLines.length > 2 ? rawLines[1] : '';
+                matches.push({
+                    name,
+                    headline,
+                    href,
+                    age: ageStr
+                });
+            }
+        }
+        return {
+            totalLoaded: withdrawBtns.length,
+            matches: matches.reverse()  // Oldest first
+        };
+    })()
+    """) or {"totalLoaded": 0, "matches": []}
+
+    total_loaded = old_invites.get("totalLoaded", 0)
+    targets = old_invites.get("matches", [])
+
+    log(f"[*] Loaded {total_loaded} total pending sent invitation(s).")
+    if not targets:
+        log(f"[{GREEN}DONE{RESET}] No pending invitations are 1 month or older! (0 to withdraw)")
+        return 0
+
+    log(f"[*] Found {BOLD}{len(targets)}{RESET} invitation(s) ignored for 1 month or longer:\n")
+    for idx, t in enumerate(targets, 1):
+        log(f"  {idx}. {BOLD}{t['name']}{RESET} ({YELLOW}{t['age']}{RESET}) — {t['headline'][:60]} [{t['href']}]")
+
+    log(f"\n[*] Starting withdrawal sequence for {len(targets)} old invitation(s)...\n")
+    withdrawn_count = 0
+
+    for idx, t in enumerate(targets, 1):
+        target_href = t["href"]
+        target_name = t["name"]
+        target_age = t["age"]
+
+        # Click the Withdraw button on the matching card
+        clicked_card = await cdp.eval(f"""
+        (() => {{
+            const targetHref = {json.dumps(target_href)};
+            const main = document.querySelector('main') || document.body;
+            const withdrawBtns = Array.from(main.querySelectorAll('a, button, div[role="button"]')).filter(
+                el => (el.innerText || '').trim().toLowerCase() === 'withdraw'
+            );
+            for (const btn of withdrawBtns) {{
+                let p = btn;
+                for (let i = 0; i < 6; i++) {{
+                    if (p.parentElement && p.parentElement.querySelector('a[href*="/in/"]')) {{
+                        p = p.parentElement;
+                        break;
+                    }}
+                    if (p.parentElement) p = p.parentElement;
+                }}
+                const a = p.querySelector('a[href*="/in/"]');
+                const href = a ? a.href.split('?')[0] : '';
+                if (href === targetHref) {{
+                    btn.scrollIntoView({{block: 'center'}});
+                    btn.click();
+                    return true;
+                }}
+            }}
+            return false;
+        }})()
+        """)
+
+        if not clicked_card:
+            log(f"[-] Could not locate Withdraw button for {target_name} ({target_href}); skipping.")
+            continue
+
+        await asyncio.sleep(1.2)
+
+        # Click the confirmation 'Withdraw' button inside the modal dialog
+        confirmed = await cdp.eval("""
+        (() => {
+            const dialogs = Array.from(document.querySelectorAll('[role="dialog"], .artdeco-modal, dialog'));
+            for (const d of dialogs) {
+                const txt = (d.innerText || '').toLowerCase();
+                if (!txt.includes('withdraw')) continue;
+                const confirmBtn = Array.from(d.querySelectorAll('button, a, div[role="button"]')).find(b => {
+                    const t = (b.innerText || '').trim().toLowerCase();
+                    const aria = (b.getAttribute('aria-label') || '').toLowerCase();
+                    return t === 'withdraw' || aria.startsWith('withdraw invitation');
+                });
+                if (confirmBtn) {
+                    confirmBtn.click();
+                    return true;
+                }
+            }
+            return false;
+        })()
+        """)
+
+        if confirmed:
+            withdrawn_count += 1
+            log(f"[+] {GREEN}WITHDRAWN ({withdrawn_count}/{len(targets)}):{RESET} {BOLD}{target_name}{RESET} ({target_age}) — {target_href}")
+        else:
+            log(f"[-] {YELLOW}WARNING:{RESET} Confirmation modal did not appear for {target_name}.")
+
+        await asyncio.sleep(random.uniform(2.0, 3.6))
+
+    log(f"\n{BOLD}{GREEN}======================================================{RESET}")
+    log(f"{BOLD}{GREEN}  ✓ WITHDRAW OLD INVITATIONS COMPLETE!                {RESET}")
+    log(f"{BOLD}{GREEN}  Total withdrawn (>= 1 month old): {withdrawn_count}/{len(targets)} {RESET}")
+    log(f"{BOLD}{GREEN}======================================================{RESET}\n")
+    return withdrawn_count
 
 
 # ==============================================================================
@@ -2582,8 +2775,10 @@ def parse_args():
       - Connect ALL (--all):   python3 linkedin-connector.py "Shopify" --all
       - Explicit count:        python3 linkedin-connector.py "Shopify" 5
       - Flagged count:         python3 linkedin-connector.py --company "Shopify" --count 5
+      - Withdraw old invites:  python3 linkedin-connector.py --withdraw-old   (or --unsend / --withdraw)
       - Modifiers:             --important (connects all candidates with Score >= 720 inclusive),
                                --all (connects all CONNECTION NO SENT candidates across all tiers),
+                               --withdraw-old / --unsend (withdraws pending sent invites >= 1 month old),
                                --rescan (forces fresh 8-shard scrape), --resort (fast local re-sort),
                                --scan-only (scans and builds cache without connecting),
                                --status / --stats (prints offline cache breakdown)
@@ -2592,6 +2787,7 @@ def parse_args():
     count: Optional[int] = None
     important_only = False
     connect_all = False
+    withdraw_old = False
     force_rescan = False
     do_resort = False
     scan_only = False
@@ -2614,6 +2810,9 @@ def parse_args():
             i += 1
         elif arg in ["--all", "-a"]:
             connect_all = True
+            i += 1
+        elif arg in ["--withdraw-old", "--unsend", "--withdraw", "-w"]:
+            withdraw_old = True
             i += 1
         elif arg in ["--rescan", "-r", "--fresh"]:
             force_rescan = True
@@ -2644,38 +2843,41 @@ def parse_args():
     if count is None and not important_only and not connect_all:
         important_only = True
 
-    if not company:
+    if not company and not withdraw_old:
         print(f"\n{BOLD}{RED}[ERROR] Missing company name argument.{RESET}")
         print(f"\n{BOLD}Usage:{RESET}")
         print("  python3 linkedin-connector.py <company_name> [--important | --all | <number_of_connections>] [--rescan] [--scan-only] [--resort] [--status]")
-        print("  python3 linkedin-connector.py --company <company_name> [--important | --all | --count <number_of_connections>]")
+        print("  python3 linkedin-connector.py --withdraw-old")
         print(f"\n{BOLD}Examples:{RESET}")
         print('  python3 linkedin-connector.py "Shopify"               # Default: --important (connects all with Score >= 720)')
         print('  python3 linkedin-connector.py "Shopify" --important   # Explicit: connects all with Score >= 720')
         print('  python3 linkedin-connector.py "Shopify" --all         # Connects to ALL remaining candidates (no score cutoff)')
         print('  python3 linkedin-connector.py "Shopify" 5             # Connects to top 5 candidates')
+        print('  python3 linkedin-connector.py --withdraw-old          # Withdraws all sent invitations >= 1 month old')
         print('  python3 linkedin-connector.py "Shopify" --resort')
         print('  python3 linkedin-connector.py "Shopify" --status')
         print('  python3 linkedin-connector.py "Mozilla" --scan-only --rescan\n')
         sys.exit(1)
 
-    return company, count, important_only, connect_all, force_rescan, do_resort, scan_only, show_status
+    return company, count, important_only, connect_all, withdraw_old, force_rescan, do_resort, scan_only, show_status
 
 
 async def main_unified():
     """Main asynchronous execution flow coordinating browser setup, scan, and connection."""
-    company_name, connection_count, important_only, connect_all, force_rescan, do_resort, scan_only, show_status = parse_args()
-    cache_path = get_cache_filepath(company_name)
+    company_name, connection_count, important_only, connect_all, withdraw_old, force_rescan, do_resort, scan_only, show_status = parse_args()
+    cache_path = get_cache_filepath(company_name) if company_name else ""
 
     # Standalone offline modes: exit immediately without launching Brave
-    if do_resort:
+    if do_resort and company_name:
         resort_cache_file(company_name)
         return
-    if show_status:
+    if show_status and company_name:
         show_cache_status(company_name)
         return
 
-    if scan_only:
+    if withdraw_old and not company_name:
+        mode_str = "Withdraw Sent Invitations >= 1 Month Old (--withdraw-old)"
+    elif scan_only:
         mode_str = "Scan Only (Build Cache)"
     elif connect_all:
         mode_str = "--all (Connect ALL remaining CONNECTION NO SENT candidates across all tiers)"
@@ -2687,9 +2889,11 @@ async def main_unified():
     print(f"\n{BOLD}{BLUE}======================================================{RESET}")
     print(f"{BOLD}{BLUE}       LinkedIn Automation AI - Unified Engine         {RESET}")
     print(f"{BOLD}{BLUE}======================================================{RESET}")
-    print(f"• Target Company: {BOLD}{company_name}{RESET}")
+    if company_name:
+        print(f"• Target Company: {BOLD}{company_name}{RESET}")
     print(f"• Mode: {BOLD}{mode_str}{RESET}")
-    print(f"• Persistent Cache File: {CYAN}{cache_path}{RESET}")
+    if cache_path:
+        print(f"• Persistent Cache File: {CYAN}{cache_path}{RESET}")
     print(f"• Cadence: Random 3-15m timeout in milliseconds (180,000ms - 900,000ms)")
     print(f"• Strict Safeguard: Single Window / Single Tab")
     print(f"• Verification: Sent Invitations dashboard check\n")
@@ -2706,6 +2910,11 @@ async def main_unified():
         is_authenticated = await check_and_verify_login(cdp)
         if not is_authenticated:
             sys.exit(0)
+
+        if withdraw_old:
+            await withdraw_old_sent_invitations(cdp)
+            if not company_name:
+                return
 
         # Step 2: Check if cached employees list exists or if full scan is required
         has_cache = os.path.exists(cache_path) and len(load_cached_employees(company_name)) > 0
