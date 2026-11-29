@@ -69,11 +69,125 @@ def is_cdp_available() -> bool:
         return False
 
 
-def launch_brave():
-    """Launches Brave with debugging flags and isolated user data directory."""
+def get_page_tabs() -> list:
+    """Gets only 'page' type targets from CDP."""
+    try:
+        url = f"{CDP_BASE_URL}/json"
+        req = urllib.request.Request(url)
+        with urllib.request.urlopen(req, timeout=2.5) as resp:
+            data = json.loads(resp.read().decode())
+            return [t for t in data if t.get("type") == "page"]
+    except Exception:
+        return []
+
+
+def kill_existing_brave():
+    """Cleanly terminates existing Brave automation browser process to free port/profile."""
+    print(f"[*] Terminating existing Brave processes associated with automation...")
+    
+    # Terminate by CDP port
+    try:
+        out = subprocess.check_output(["lsof", "-t", "-i", f":{CDP_PORT}"], stderr=subprocess.DEVNULL).decode()
+        for pid in out.split():
+            if pid.strip():
+                try:
+                    os.kill(int(pid.strip()), 15)  # SIGTERM
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+    # Also terminate any processes holding the specific automation profile
+    try:
+        subprocess.run(["pkill", "-f", PROFILE_DIR], stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+    # Wait for port to free
+    for _ in range(12):
+        if not is_cdp_available():
+            break
+        time.sleep(0.4)
+
+    # Force kill if still holding
     if is_cdp_available():
-        print(f"[{GREEN}OK{RESET}] An existing browser session is already active on port {CDP_PORT}.")
-        return
+        try:
+            out = subprocess.check_output(["lsof", "-t", "-i", f":{CDP_PORT}"], stderr=subprocess.DEVNULL).decode()
+            for pid in out.split():
+                if pid.strip():
+                    try:
+                        os.kill(int(pid.strip()), 9)  # SIGKILL
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        time.sleep(0.8)
+
+
+def close_tab(tab_id: str) -> bool:
+    """Closes a specific tab via CDP endpoint."""
+    try:
+        url = f"{CDP_BASE_URL}/json/close/{tab_id}"
+        req = urllib.request.Request(url)
+        with urllib.request.urlopen(req, timeout=2) as resp:
+            return True
+    except Exception:
+        return False
+
+
+def enforce_single_tab(preferred_url_contains: str = "linkedin.com") -> Optional[Dict[str, Any]]:
+    """
+    Safeguard (In the middle of execution):
+    Guarantees strictly ONE window and ONE tab is open.
+    Closes all extra tabs. If extra tabs cannot be pruned, restarts Brave.
+    """
+    page_tabs = get_page_tabs()
+    if not page_tabs:
+        return None
+
+    if len(page_tabs) == 1:
+        return page_tabs[0]
+
+    print(f"[{YELLOW}!{RESET}] Safeguard: {len(page_tabs)} tabs detected during execution (expected 1). Pruning extra tabs...")
+
+    # Choose primary tab to keep
+    primary_tab = None
+    for t in page_tabs:
+        if preferred_url_contains and preferred_url_contains in t.get("url", ""):
+            primary_tab = t
+            break
+    if not primary_tab:
+        primary_tab = page_tabs[0]
+
+    # Close all other tabs
+    for t in page_tabs:
+        if t.get("id") != primary_tab.get("id"):
+            close_tab(t.get("id"))
+
+    time.sleep(0.6)
+    remaining_tabs = get_page_tabs()
+    if len(remaining_tabs) == 1:
+        print(f"[{GREEN}✓{RESET}] Safeguard enforced: Extra tabs closed. Exactly 1 tab remaining.")
+        return remaining_tabs[0]
+
+    # If still > 1 tab, restart browser to enforce the single-tab state
+    print(f"[{YELLOW}!{RESET}] Extra tabs persistent. Restarting Brave to guarantee single-window state...")
+    kill_existing_brave()
+    launch_brave()
+    return get_or_create_linkedin_tab()
+
+
+def launch_brave():
+    """Launches Brave with debugging flags and isolated profile, enforcing single-window/tab."""
+    if is_cdp_available():
+        page_tabs = get_page_tabs()
+        if len(page_tabs) == 1:
+            print(f"[{GREEN}OK{RESET}] An existing browser session is active on port {CDP_PORT} with exactly 1 tab.")
+            return
+        else:
+            print(f"[{YELLOW}!{RESET}] Safeguard: Existing browser has {len(page_tabs)} tabs (expected exactly 1).")
+            print(f"[*] Terminating existing browser and reopening fresh single-window session...")
+            kill_existing_brave()
 
     print(f"[*] Starting Brave with isolated profile ({PROFILE_DIR})...")
     os.makedirs(PROFILE_DIR, exist_ok=True)
@@ -101,7 +215,10 @@ def launch_brave():
     for _ in range(25):
         time.sleep(1)
         if is_cdp_available():
-            print(f"[{GREEN}OK{RESET}] Browser CDP connected successfully!")
+            page_tabs = get_page_tabs()
+            if len(page_tabs) > 1:
+                enforce_single_tab()
+            print(f"[{GREEN}OK{RESET}] Browser CDP connected with strictly 1 window & tab!")
             return
 
     print(f"[{RED}ERROR{RESET}] Timed out waiting for browser on port {CDP_PORT}.")
@@ -109,7 +226,7 @@ def launch_brave():
 
 
 def get_tabs() -> list:
-    """Gets list of tabs from CDP."""
+    """Gets list of all targets from CDP."""
     try:
         url = f"{CDP_BASE_URL}/json"
         req = urllib.request.Request(url)
@@ -120,9 +237,9 @@ def get_tabs() -> list:
 
 
 def get_or_create_linkedin_tab() -> Optional[Dict[str, Any]]:
-    """Finds or creates a LinkedIn tab."""
-    tabs = get_tabs()
-    page_tabs = [t for t in tabs if t.get("type") == "page"]
+    """Finds or creates a LinkedIn tab while enforcing single-tab rule."""
+    enforce_single_tab()
+    page_tabs = get_page_tabs()
 
     # Prefer an existing LinkedIn tab
     for t in page_tabs:
@@ -222,8 +339,10 @@ class ResilientCDPClient:
         return val.get("value")
 
     async def navigate(self, url: str):
+        enforce_single_tab()
         await self.call("Page.navigate", {"url": url})
         await asyncio.sleep(3.0)
+        enforce_single_tab()
 
 
 async def verify_linkedin_session(cdp: ResilientCDPClient):

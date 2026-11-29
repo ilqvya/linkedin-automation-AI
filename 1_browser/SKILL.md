@@ -17,6 +17,9 @@ This module provides a standalone environment for controlling LinkedIn without i
 3. **Direct CDP Control**:
    - Runs with `--remote-debugging-port=9222`.
    - Allows Python scripts to communicate directly with browser tabs over WebSockets.
+4. **Strict Single Window & Single Tab Safeguard**:
+   - **At startup**: If more than 1 tab or window exists, the script automatically terminates the Brave process and restarts a clean single-window session.
+   - **In the middle of execution**: If extra tabs or popups open (e.g., auth popups or stray links), the script automatically prunes all extra tabs immediately via CDP, keeping only the primary tab. If pruning fails, it restarts the browser to maintain clean state.
 
 ## How to Run
 
