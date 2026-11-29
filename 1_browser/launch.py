@@ -178,18 +178,17 @@ def enforce_single_tab(preferred_url_contains: str = "linkedin.com") -> Optional
 
 
 def launch_brave():
-    """Launches Brave with debugging flags and isolated profile, enforcing single-window/tab."""
+    """Launches Brave with debugging flags and isolated profile, enforcing a 100% clean single-window run."""
+    # Clean run safeguard: always terminate any existing session at startup
     if is_cdp_available():
-        page_tabs = get_page_tabs()
-        if len(page_tabs) == 1:
-            print(f"[{GREEN}OK{RESET}] An existing browser session is active on port {CDP_PORT} with exactly 1 tab.")
-            return
-        else:
-            print(f"[{YELLOW}!{RESET}] Safeguard: Existing browser has {len(page_tabs)} tabs (expected exactly 1).")
-            print(f"[*] Terminating existing browser and reopening fresh single-window session...")
-            kill_existing_brave()
+        print(f"[*] Clean Run Safeguard: Existing browser process detected on port {CDP_PORT}.")
+        print("[*] Terminating existing session to guarantee a fresh, single-window run...")
+        kill_existing_brave()
+    else:
+        # Also ensure no zombie processes are holding the automation profile
+        kill_existing_brave()
 
-    print(f"[*] Starting Brave with isolated profile ({PROFILE_DIR})...")
+    print(f"[*] Starting fresh Brave instance with isolated profile ({PROFILE_DIR})...")
     os.makedirs(PROFILE_DIR, exist_ok=True)
 
     # Use macOS `open -n -a` to detach the GUI app completely from the terminal process
@@ -218,7 +217,7 @@ def launch_brave():
             page_tabs = get_page_tabs()
             if len(page_tabs) > 1:
                 enforce_single_tab()
-            print(f"[{GREEN}OK{RESET}] Browser CDP connected with strictly 1 window & tab!")
+            print(f"[{GREEN}OK{RESET}] Fresh Brave session connected with strictly 1 window & tab!")
             return
 
     print(f"[{RED}ERROR{RESET}] Timed out waiting for browser on port {CDP_PORT}.")

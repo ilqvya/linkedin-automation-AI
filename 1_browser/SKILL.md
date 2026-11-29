@@ -18,7 +18,7 @@ This module provides a standalone environment for controlling LinkedIn without i
    - Runs with `--remote-debugging-port=9222`.
    - Allows Python scripts to communicate directly with browser tabs over WebSockets.
 4. **Strict Single Window & Single Tab Safeguard**:
-   - **At startup**: If more than 1 tab or window exists, the script automatically terminates the Brave process and restarts a clean single-window session.
+   - **Clean Run At Startup**: If any existing Brave automation process or session is alive, the script automatically terminates it to ensure every execution begins with a completely fresh, clean run (1 window, 1 tab, 0 stale tabs).
    - **In the middle of execution**: If extra tabs or popups open (e.g., auth popups or stray links), the script automatically prunes all extra tabs immediately via CDP, keeping only the primary tab. If pruning fails, it restarts the browser to maintain clean state.
 
 ## How to Run
@@ -31,7 +31,7 @@ python3 1_browser/launch.py
 
 ### What `launch.py` Does Automatically:
 1. **Checks Browser Installation**: Confirms Brave Browser is installed at `/Applications/Brave Browser.app`. If missing, prints the exact command: `brew install --cask brave-browser`.
-2. **Checks Port 9222 & Session**: If already open, attaches to it; otherwise spawns Brave with:
+2. **Clean Run Guarantee**: Terminates any lingering Brave automation processes/ports to start fresh. Spawns Brave with:
    - `--remote-debugging-port=9222`
    - `--user-data-dir=$HOME/.linkedin-automation-brave-profile`
    - `--no-first-run --no-default-browser-check`
