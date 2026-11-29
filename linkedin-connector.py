@@ -1342,48 +1342,57 @@ SCAN_SHARDS: List[Dict[str, Any]] = [
     {
         "name": "Canada (2nd Degree)",
         "geo": ["101174742"],  # Canada
-        "network": ["S"]        # 2nd degree (mutual connections = highest acceptance)
+        "network": ["S"],       # 2nd degree (mutual connections = highest acceptance)
+        "country_tag": "Canada"
     },
     {
         "name": "Canada (3rd+ Degree)",
         "geo": ["101174742"],  # Canada
-        "network": ["O"]        # 3rd+ degree (out of immediate network)
+        "network": ["O"],       # 3rd+ degree (out of immediate network)
+        "country_tag": "Canada"
     },
     {
         "name": "United States (2nd Degree)",
         "geo": ["103644278"],  # United States
-        "network": ["S"]
+        "network": ["S"],
+        "country_tag": "United States"
     },
     {
         "name": "United States (3rd+ Degree)",
         "geo": ["103644278"],  # United States
-        "network": ["O"]
+        "network": ["O"],
+        "country_tag": "United States"
     },
     {
         "name": "Europe, UK, Switzerland & Ukraine (2nd Degree)",
         # 100506914 = Europe continent, 102257491 = UK, 106693272 = Switzerland, 102264497 = Ukraine
         "geo": ["100506914", "102257491", "106693272", "102264497"],
-        "network": ["S"]
+        "network": ["S"],
+        "country_tag": "UK / Europe"
     },
     {
         "name": "Europe, UK, Switzerland & Ukraine (3rd+ Degree)",
         "geo": ["100506914", "102257491", "106693272", "102264497"],
-        "network": ["O"]
+        "network": ["O"],
+        "country_tag": "UK / Europe"
     },
     {
         "name": "Mexico",
         "geo": ["103323778"],  # Mexico country code
-        "network": None         # Single search captures all (smaller regional pool)
+        "network": None,        # Single search captures all (smaller regional pool)
+        "country_tag": "Mexico"
     },
     {
         "name": "Australia & New Zealand",
         "geo": ["101452733", "105490917"],  # 101452733 = Australia, 105490917 = New Zealand
-        "network": None         # Single search captures all
+        "network": None,        # Single search captures all
+        "country_tag": "Australia & NZ"
     },
     {
         "name": "Global / All Locations (Rest of World Fallback)",
         "geo": None,            # Captures remaining hubs (Singapore, Japan, Israel, Brazil, etc.)
-        "network": None         # O(1) deduplication skips anyone already found in Shards 1-8
+        "network": None,        # O(1) deduplication skips anyone already found in Shards 1-8
+        "country_tag": ""
     }
 ]
 
@@ -1548,13 +1557,24 @@ async def scan_all_employees_to_cache(
                     if u_key in all_scanned_map:
                         continue
 
+                    # Ensure the candidate's location string explicitly includes the shard's geographic tag
+                    # (e.g. "Canada" or "United States") so even smaller cities/suburbs or cards with blank
+                    # location subtitles are 100% guaranteed to retain their geographic code in the TXT cache!
+                    raw_card_loc = card.get("location", "").strip()
+                    shard_country_tag = shard.get("country_tag", "").strip()
+                    if shard_country_tag:
+                        _, detected_lbl = get_location_boost(raw_card_loc, card.get("headline", ""))
+                        if not detected_lbl:
+                            raw_card_loc = f"{raw_card_loc}, {shard_country_tag}" if raw_card_loc else shard_country_tag
+                    card["location"] = raw_card_loc
+
                     is_valid, score, tier_name = calculate_smart_score(
                         card.get("name", ""),
                         card.get("headline", ""),
                         card.get("full", ""),
                         company_name,
                         enforced_company_facet=has_facet,
-                        location=card.get("location", "")
+                        location=raw_card_loc
                     )
 
                     if not is_valid or score <= 0:
