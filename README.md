@@ -68,32 +68,31 @@ python3 linkedin-connector.py "Shopify" --status
 * **Instant In-Memory Deduplication:** Uses canonical URL hashing to ensure any profile seen across multiple shards is only recorded once.
 * **Shard & Page-Level Checkpointing:** Automatically saves state to `/tmp/<company>_employees_raw.json` after every page. If interrupted via `Ctrl+C`, it saves all employees gathered so far, and resumes seamlessly on the next run.
 
-### Local Smart Seniority Ranking & Tier-Safe Location Priority
-* Filters out past employees, external agencies, and non-relevant roles, then scores active employees by role seniority and geographic priority.
-* **Tier-Safe Location Booster:** Within each seniority tier, candidates are prioritized by location:
-  * **Vancouver / BC (Lower Mainland):** `+15 points`
-  * **Rest of Canada (Toronto, Montreal, Ottawa, etc.):** `+10 points`
-  * **United States (Silicon Valley, Seattle, NYC, etc.):** `+5 points`
-  * **Global / Other:** `+0 points`
-* *Strict Tier Boundary Invariance:* Because adjacent tiers are separated by at least 60 points, the location booster operates strictly as an intra-tier tie-breaker. A German Senior Recruiter (1600 pts) or German Senior Engineer (580 pts) will **never** be outranked by a Vancouver Junior Developer (465 pts).
+### Local Smart Seniority Ranking & Country Sub-Priority
+* Filters out past employees, external agencies, and non-relevant roles, then ranks active employees by **Seniority Tier first** and **Country Sub-Priority second**:
+  1. 🇨🇦 **Canada:** `+10 points`
+  2. 🇺🇸 **United States:** `+5 points`
+  3. 🌐 **Rest of the World:** `+0 points`
+* **Strict Tier Boundary Invariance:** Because adjacent tiers are separated by at least 60 points, the country sub-priority (`+10` / `+5` / `+0`) acts strictly as an intra-tier tie-breaker. A higher-tier candidate anywhere in the world (e.g., a Senior Recruiter in Germany at `1600`) will **always** rank above a lower-tier candidate in Canada (e.g., a Junior Developer in Canada at `460`).
+* **`--important` Default Threshold (`Score >= 720`):** Running `python3 linkedin-connector.py "<company>"` connects to all `PENDING` candidates from **Tier 1A (`2000`) down to Tier 3B: Engineering Managers (`720`)**, skipping everyone scored below `720`.
 
-| Tier | Role Category | Base Score | Score with Vancouver / BC Boost | Example Titles |
-| :--- | :--- | :--- | :--- | :--- |
-| **Tier 1A** | **Executive Talent Leaders** | **2000** | **2015** | Head of Talent, VP People, CPO, Director of Talent Acquisition, Head of HR |
-| **Tier 1B** | **Lead & Manager Recruiters** | **1750** | **1765** | Recruiting Manager, Principal Recruiter, Lead Recruiter, Staff Recruiter, TA Lead |
-| **Tier 1C** | **Senior Technical & Senior Recruiters** | **1600** | **1615** | Senior Technical Recruiter, Sr. Recruiter, Senior Talent Partner |
-| **Tier 1D** | **Technical Recruiters & Recruiters** | **1400** | **1415** | Technical Recruiter, Recruiter, Talent Acquisition Partner / Specialist |
-| **Tier 1E** | **Sourcers & People Operations** | **1250** | **1265** | Lead Sourcer, Talent Sourcer, HRBP, People Partner, People Operations |
-| **Tier 2A** | **C-Level & Founders** | **1150** | **1165** | Founder, Co-Founder, CEO, CTO, COO, Chief Product Officer |
-| **Tier 2B** | **Product Executives** | **1050** | **1065** | VP of Product, Head of Product, Director of Product |
-| **Tier 2C** | **Senior & Lead Product Managers** | **950** | **965** | Principal PM, Group PM, Lead PM, Senior Product Manager, Technical PM |
-| **Tier 2D** | **Product Managers** | **850** | **865** | Product Manager, Product Lead, Associate PM |
-| **Tier 3A** | **Engineering Directors & VPs** | **780** | **795** | VP of Engineering, Head of Engineering, Director of Engineering |
-| **Tier 3B** | **Engineering Managers** | **720** | **735** | Senior Engineering Manager, Engineering Manager, Software Development Manager |
-| **Tier 3C** | **Architects & Staff/Principal Engineers** | **650** | **665** | Chief/Principal Architect, Staff Engineer, Principal Engineer, Fellow |
-| **Tier 3D** | **Senior Software Engineers** | **580** | **595** | Senior Software Engineer, Senior Developer, Lead Developer |
-| **Tier 3E** | **Software Engineers** | **450** | **465** | Software Engineer, Developer, Full Stack, ML Engineer |
-| **Tier 4** | **Other Verified Employees** | **200** | **215** | Other active company employees |
+| Tier | Role Category | Score | Example Titles |
+| :--- | :--- | :--- | :--- |
+| **Tier 1A** | **Executive Talent Leaders** | **2000** | Head of Talent, VP People, CHRO, Director of Talent Acquisition, Head of HR |
+| **Tier 1B** | **Lead & Manager Recruiters** | **1750** | Recruiting Manager, Principal Recruiter, Lead Recruiter, Staff Recruiter, Executive Search Lead |
+| **Tier 1C** | **Senior Technical & Senior Recruiters** | **1600** | Senior Technical Recruiter, Sr. Recruiter, Senior Talent Partner |
+| **Tier 1D** | **Technical Recruiters & Recruiters** | **1400** | Technical Recruiter, Recruiter, Talent Acquisition Partner / Specialist |
+| **Tier 1E** | **Sourcers & People Operations** | **1250** | Lead Sourcer, Talent Sourcer, HRBP, People Partner, People Operations |
+| **Tier 2A** | **C-Level & Founders** | **1150** | Founder, Co-Founder, CEO, CTO, COO, Chief Product Officer |
+| **Tier 2B** | **Product Executives** | **1050** | SVP / VP of Product, Head of Product, Director of Product |
+| **Tier 2C** | **Senior & Lead Product Managers** | **950** | Principal PM, Group PM, Lead PM, Senior Product Manager, Technical PM |
+| **Tier 2D** | **Product Managers** | **850** | Product Manager, Product Lead, Associate PM |
+| **Tier 3A** | **Engineering Directors & VPs** | **780** | SVP / VP of Engineering, Head of Engineering, Director of Engineering |
+| **Tier 3B** | **Engineering Managers** | **720** | Senior Engineering Manager, Engineering Manager, Software Development Manager |
+| **Tier 3C** | **Architects & Staff/Principal Engineers** | **650** | Chief/Principal Architect, Staff Engineer, Principal Engineer, Fellow |
+| **Tier 3D** | **Senior Software Engineers** | **580** | Senior Software Engineer, Senior Developer, Lead Developer |
+| **Tier 3E** | **Software Engineers** | **450** | Software Engineer, Developer, Full Stack, ML Engineer |
+| **Tier 4** | **Other Verified Employees** | **200** | Other active company employees |
 
 ### Stage 3: Persistent Cache (`~/.linkedscript/`) & Double-Verified Connector
 * Sorted employee lists are stored in `~/.linkedscript/<company_name>_employees.txt` as a 4-column Tab-Separated file (TSV):

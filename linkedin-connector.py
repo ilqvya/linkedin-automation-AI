@@ -25,10 +25,13 @@ Architecture & Core Design Principles:
 
 3. TIER-SAFE SENIORITY & LOCATION RANKING ENGINE:
    - Primary Sort: Seniority Tier (Tier 1A Recruiters down to Tier 4 Employees).
-   - Secondary Sort: Intra-Tier Location (Vancouver/BC +15 > Canada +10 > US +5 > Global +0).
+   - Secondary Sort (Intra-Tier Location Sub-Priority):
+       1. Canada (+10 points)
+       2. United States (+5 points)
+       3. Rest of the World (+0 points)
    - Mathematical Tier Invariance: Minimum tier gap is 60+ points; maximum location boost
-     is 15 points. A higher-tier candidate (e.g. German Recruiter: 1600) will ALWAYS outrank
-     a lower-tier candidate (e.g. Vancouver Junior Dev: 465).
+     is 10 points. A higher-tier candidate (e.g. German Recruiter: 1600) will ALWAYS outrank
+     a lower-tier candidate (e.g. Canadian Junior Dev: 460).
 
 4. DOUBLE-VERIFIED AUTO-CONNECTOR:
    - Navigates directly to profile, discovers Connect button (or handles 'More' dropdown).
@@ -724,18 +727,17 @@ def is_former_affiliation(text: str, company_lower: str) -> bool:
 
 def get_location_boost(location: str = "", headline: str = "", full_text: str = "") -> Tuple[int, str]:
     """
-    Sub-tier location helper (0 - 15 points):
-    Prioritizes candidates geographically WITHOUT breaking tier boundaries.
-    Because adjacent tiers are separated by at least 60 points, a maximum +15 boost
+    Sub-tier country location helper (0 - 10 points):
+    Prioritizes candidates geographically by country WITHOUT breaking tier boundaries.
+    Because adjacent tiers are separated by at least 60 points, a maximum +10 boost
     acts purely as an intra-tier tie-breaker:
-      - Vancouver / BC (Lower Mainland): +15 points
-      - Canada (other provinces: Ontario/Toronto, Quebec/Montreal, etc.): +10 points
-      - United States (US / Silicon Valley / Seattle / NYC, etc.): +5 points
-      - Other / Global / Unknown: +0 points
+      1. Canada (nationwide: BC, Ontario, Quebec, Alberta, etc.): +10 points
+      2. United States (nationwide): +5 points
+      3. Rest of the World: +0 points
 
     Anti-False-Positive Safeguards:
       - Evaluates strictly on `location` + `headline` (ignores `full_text` mutual connection names
-        such as 'Victoria' or 'Austin' and 'Past:' job lines).
+        and 'Past:' job lines).
       - Requires 2-letter province/state codes (BC, ON, CA, WA, OR, etc.) to follow a comma or pipe
         delimiter (e.g. 'Vancouver, BC' or 'Seattle, WA') so English words like 'on'/'or' or
         country abbreviations like 'NL' (Netherlands) never false-match.
@@ -744,27 +746,18 @@ def get_location_boost(location: str = "", headline: str = "", full_text: str = 
     hl_only = headline.lower().strip()
     geo_text = f"{loc_only} | {hl_only}"
 
-    # 1. Vancouver / British Columbia (Lower Mainland, Victoria, Kelowna, etc.)
-    vancouver_pat = (
-        r"\b(?:vancouver|greater\s+vancouver|metro\s+vancouver|burnaby|richmond|surrey|"
-        r"coquitlam|delta|langley|north\s+vancouver|west\s+vancouver|victoria|kelowna|whistler|british\s+columbia)\b"
-    )
-    if re.search(vancouver_pat, geo_text):
-        return 15, "Vancouver / BC"
-    if re.search(r"(?:,\s*|\|\s*|\bin\s+)(?:bc|b\.c\.)\b", geo_text) or loc_only in ("bc", "b.c."):
-        return 15, "Vancouver / BC"
-
-    # 2. Rest of Canada
+    # 1. Canada (nationwide)
     canada_pat = (
-        r"\b(?:canada|ontario|quebec|alberta|manitoba|saskatchewan|nova\s+scotia|new\s+brunswick|newfoundland|"
+        r"\b(?:canada|british\s+columbia|ontario|quebec|alberta|manitoba|saskatchewan|nova\s+scotia|new\s+brunswick|newfoundland|"
+        r"vancouver|greater\s+vancouver|metro\s+vancouver|burnaby|richmond|surrey|coquitlam|delta|langley|north\s+vancouver|west\s+vancouver|victoria|kelowna|whistler|"
         r"toronto|greater\s+toronto|gta|montreal|ottawa|calgary|edmonton|waterloo|kitchener|mississauga|winnipeg|halifax|quebec\s+city)\b"
     )
     if re.search(canada_pat, geo_text):
         return 10, "Canada"
-    if re.search(r"(?:,\s*|\|\s*)(?:on|qc|ab|mb|sk|ns|nb)\b", geo_text):
+    if re.search(r"(?:,\s*|\|\s*|\bin\s+)(?:bc|b\.c\.|on|qc|ab|mb|sk|ns|nb)\b", geo_text) or loc_only in ("bc", "b.c."):
         return 10, "Canada"
 
-    # 3. United States
+    # 2. United States (nationwide)
     us_pat = (
         r"\b(?:united\s+states|usa|u\.s\.a?|u\.s\.|california|washington|new\s+york|texas|massachusetts|colorado|"
         r"illinois|georgia|florida|north\s+carolina|oregon|utah|virginia|pennsylvania|ohio|michigan|arizona|minnesota|"
@@ -776,7 +769,7 @@ def get_location_boost(location: str = "", headline: str = "", full_text: str = 
     if re.search(r"(?:,\s*|\|\s*)(?:ca|wa|ny|tx|ma|co|il|ga|fl|nc|or|ut|va|pa|oh|mi|az|mn|nj|ct|md)\b", geo_text):
         return 5, "United States"
 
-    # 4. Global regional labels (0 boost points, preserves strict tier boundary)
+    # 3. Rest of the World (0 boost points, preserves strict tier boundary)
     if re.search(r"\b(?:mexico|mexico\s+city|guadalajara|monterrey)\b", geo_text):
         return 0, "Mexico"
     if re.search(r"\b(?:australia|new\s+zealand|sydney|melbourne|brisbane|auckland|wellington)\b", geo_text):
@@ -819,7 +812,7 @@ def calculate_smart_score(
     
     3. STAGE 3 - SENIORITY MAPPING & TIER-SAFE LOCATION PRIORITY:
        - Maps the candidate to their exact Seniority Tier (Tier 1A through Tier 4).
-       - Applies the intra-tier location booster (Vancouver/BC +15 > Canada +10 > US +5 > Global +0).
+       - Applies the intra-tier country sub-priority (Canada +10 > US +5 > Rest of World +0).
        - Returns: (is_valid, final_score, display_tier_label)
     """
     combined_all = f"{name} {headline} {full_text}".lower()
@@ -1056,7 +1049,7 @@ def calculate_smart_score(
         base_score = 200
         tier_name = "Tier 4: Verified Employee"
 
-    # Intra-tier location booster (Vancouver/BC: +15, Canada: +10, US: +5, Global: +0)
+    # Intra-tier country sub-priority (Canada: +10, United States: +5, Rest of World: +0)
     loc_boost, loc_label = get_location_boost(location, headline, full_text)
     total_score = base_score + loc_boost
     display_tier = f"{tier_name} ({loc_label})" if loc_label else tier_name
