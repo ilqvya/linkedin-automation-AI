@@ -2447,11 +2447,11 @@ async def withdraw_old_sent_invitations(cdp: ResilientCDPClient) -> int:
     Navigates to https://www.linkedin.com/mynetwork/invitation-manager/sent/,
     scrolls through the entire Sent Invitations list to load all pending invites,
     and automatically withdraws (unsends) all invitations that have been ignored
-    for 1 month or longer (e.g. 'Sent 1 month ago', 'Sent X months ago', 'Sent 4+ weeks ago', 'Sent X year(s) ago').
+    for 2 weeks or longer (e.g. 'Sent 2 weeks ago', 'Sent 3 weeks ago', 'Sent 1 month ago', 'Sent X months/years ago').
     Returns the total number of withdrawn invitations.
     """
     log(f"\n=======================================================")
-    log(f"Sent Invitations Cleanup: Withdrawing Invites >= 1 Month Old")
+    log(f"Sent Invitations Cleanup: Withdrawing Invites >= 2 Weeks Old")
     log(f"Dashboard: https://www.linkedin.com/mynetwork/invitation-manager/sent/")
     log(f"=======================================================\n")
 
@@ -2492,14 +2492,14 @@ async def withdraw_old_sent_invitations(cdp: ResilientCDPClient) -> int:
 
         await asyncio.sleep(1.1)
 
-    # 2. Inspect all loaded cards and collect those aged >= 1 month (or >= 4 weeks / >= 1 year)
+    # 2. Inspect all loaded cards and collect those aged >= 2 weeks (2+ weeks, 1+ months, 1+ years)
     old_invites = await cdp.eval("""
     (() => {
         const main = document.querySelector('main') || document.body;
         const withdrawBtns = Array.from(main.querySelectorAll('a, button, div[role="button"]')).filter(
             el => (el.innerText || '').trim().toLowerCase() === 'withdraw'
         );
-        const oldAgeRe = /\\bSent\\s+(?:\\d+\\s+months?|\\d+\\s+years?|[4-9]\\d*\\s+weeks?|\\d{2,}\\s+weeks?)\\s+ago\\b/i;
+        const oldAgeRe = /\\bSent\\s+(?:\\d+\\s+months?|\\d+\\s+years?|[2-9]\\d*\\s+weeks?|\\d{2,}\\s+weeks?)\\s+ago\\b/i;
         const matches = [];
         const seenHrefs = new Set();
 
@@ -2545,10 +2545,10 @@ async def withdraw_old_sent_invitations(cdp: ResilientCDPClient) -> int:
 
     log(f"[*] Loaded {total_loaded} total pending sent invitation(s).")
     if not targets:
-        log(f"[{GREEN}DONE{RESET}] No pending invitations are 1 month or older! (0 to withdraw)")
+        log(f"[{GREEN}DONE{RESET}] No pending invitations are 2 weeks or older! (0 to withdraw)")
         return 0
 
-    log(f"[*] Found {BOLD}{len(targets)}{RESET} invitation(s) ignored for 1 month or longer:\n")
+    log(f"[*] Found {BOLD}{len(targets)}{RESET} invitation(s) ignored for 2 weeks or longer:\n")
     for idx, t in enumerate(targets, 1):
         log(f"  {idx}. {BOLD}{t['name']}{RESET} ({YELLOW}{t['age']}{RESET}) — {t['headline'][:60]} [{t['href']}]")
 
@@ -2626,7 +2626,7 @@ async def withdraw_old_sent_invitations(cdp: ResilientCDPClient) -> int:
 
     log(f"\n{BOLD}{GREEN}======================================================{RESET}")
     log(f"{BOLD}{GREEN}  ✓ WITHDRAW OLD INVITATIONS COMPLETE!                {RESET}")
-    log(f"{BOLD}{GREEN}  Total withdrawn (>= 1 month old): {withdrawn_count}/{len(targets)} {RESET}")
+    log(f"{BOLD}{GREEN}  Total withdrawn (>= 2 weeks old): {withdrawn_count}/{len(targets)} {RESET}")
     log(f"{BOLD}{GREEN}======================================================{RESET}\n")
     return withdrawn_count
 
@@ -2778,7 +2778,7 @@ def parse_args():
       - Withdraw old invites:  python3 linkedin-connector.py --withdraw-old   (or --unsend / --withdraw)
       - Modifiers:             --important (connects all candidates with Score >= 720 inclusive),
                                --all (connects all CONNECTION NO SENT candidates across all tiers),
-                               --withdraw-old / --unsend (withdraws pending sent invites >= 1 month old),
+                               --withdraw-old / --unsend (withdraws pending sent invites >= 2 weeks old),
                                --rescan (forces fresh 8-shard scrape), --resort (fast local re-sort),
                                --scan-only (scans and builds cache without connecting),
                                --status / --stats (prints offline cache breakdown)
@@ -2853,7 +2853,7 @@ def parse_args():
         print('  python3 linkedin-connector.py "Shopify" --important   # Explicit: connects all with Score >= 720')
         print('  python3 linkedin-connector.py "Shopify" --all         # Connects to ALL remaining candidates (no score cutoff)')
         print('  python3 linkedin-connector.py "Shopify" 5             # Connects to top 5 candidates')
-        print('  python3 linkedin-connector.py --withdraw-old          # Withdraws all sent invitations >= 1 month old')
+        print('  python3 linkedin-connector.py --withdraw-old          # Withdraws all sent invitations >= 2 weeks old')
         print('  python3 linkedin-connector.py "Shopify" --resort')
         print('  python3 linkedin-connector.py "Shopify" --status')
         print('  python3 linkedin-connector.py "Mozilla" --scan-only --rescan\n')
@@ -2876,7 +2876,7 @@ async def main_unified():
         return
 
     if withdraw_old and not company_name:
-        mode_str = "Withdraw Sent Invitations >= 1 Month Old (--withdraw-old)"
+        mode_str = "Withdraw Sent Invitations >= 2 Weeks Old (--withdraw-old)"
     elif scan_only:
         mode_str = "Scan Only (Build Cache)"
     elif connect_all:

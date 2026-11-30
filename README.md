@@ -46,7 +46,7 @@ python3 linkedin-connector.py "Shopify" --resort
 # View offline status, geographic, and seniority tier breakdown of a company's cached pool
 python3 linkedin-connector.py "Shopify" --status
 
-# Withdraw (unsend) all pending sent invitations that have been ignored for 1 month or longer
+# Withdraw (unsend) all pending sent invitations that have been ignored for 2 weeks or longer
 python3 linkedin-connector.py --withdraw-old
 python3 linkedin-connector.py --unsend
 ```
